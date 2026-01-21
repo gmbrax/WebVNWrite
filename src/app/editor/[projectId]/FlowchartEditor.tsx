@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback } from 'react'
+import { useCallback, useMemo } from 'react'
 import ReactFlow, {
   Background,
   BackgroundVariant,
@@ -11,9 +11,11 @@ import ReactFlow, {
   Connection,
   Node,
   Edge,
+  NodeTypes,
 } from 'reactflow'
 import 'reactflow/dist/style.css'
 import Toolbar from '@/components/editor/Toolbar'
+import DialogueNode from '@/components/editor/nodes/DialogueNode'
 import type { FlowchartData, FlowchartNode, FlowchartEdge } from '@/types/flowchart'
 
 type FlowchartEditorProps = {
@@ -46,6 +48,14 @@ function toReactFlowEdges(edges: FlowchartEdge[]): Edge[] {
 export default function FlowchartEditor({
   initialData,
 }: FlowchartEditorProps) {
+  // Define custom node types - memoized to prevent re-renders
+  const nodeTypes: NodeTypes = useMemo(
+    () => ({
+      dialogue: DialogueNode,
+    }),
+    []
+  )
+
   const [nodes, setNodes, onNodesChange] = useNodesState(
     toReactFlowNodes(initialData.nodes)
   )
@@ -97,6 +107,7 @@ export default function FlowchartEditor({
         <ReactFlow
           nodes={nodes}
           edges={edges}
+          nodeTypes={nodeTypes}
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
