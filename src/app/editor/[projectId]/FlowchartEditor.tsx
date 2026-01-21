@@ -179,6 +179,7 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
+          deleteKeyCode={['Delete', 'Backspace']}
           fitView
         >
           <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
