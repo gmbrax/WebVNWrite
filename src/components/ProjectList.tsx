@@ -26,6 +26,13 @@ export default function ProjectList({ initialProjects }: ProjectListProps) {
     setToast({ message: 'Project deleted successfully', type: 'success' })
   }, [])
 
+  const handleRename = useCallback((id: string, newName: string) => {
+    setProjects((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, name: newName } : p))
+    )
+    setToast({ message: 'Project renamed successfully', type: 'success' })
+  }, [])
+
   const handleCloseToast = useCallback(() => {
     setToast(null)
   }, [])
@@ -67,6 +74,7 @@ export default function ProjectList({ initialProjects }: ProjectListProps) {
             name={project.name}
             updatedAt={project.updated_at}
             onDelete={handleDelete}
+            onRename={handleRename}
           />
         ))}
       </div>
