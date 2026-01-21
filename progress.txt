@@ -15,6 +15,8 @@
 - Auth pages use 'use client' with useState, createClient() from lib/supabase/client.ts, and useRouter for redirects
 - For lists with client-side updates (delete/add), use wrapper client component that receives initialData from server component
 - Toast component in `src/components/Toast.tsx` for success/error notifications (auto-dismiss after 3s)
+- Admin operations use SUPABASE_SERVICE_ROLE_KEY (server-side only via server actions)
+- Admin users have is_admin=true in profiles table; check via .select('is_admin').eq('id', user.id).single()
 
 ---
 
@@ -238,4 +240,23 @@
   - Check if name is unchanged before making API call to avoid unnecessary requests
   - Trim whitespace from input value before validation and submission
   - handleRename callback updates project name in state using map() to preserve list order
+---
+
+## 2026-01-21 - US-016
+- What was implemented: Admin invite user functionality
+- Files changed:
+  - src/app/admin/invite/page.tsx - new admin-only page with access check (redirects non-admins)
+  - src/app/admin/invite/InviteForm.tsx - client component with invite form and state management
+  - src/app/admin/invite/actions.ts - server action using service role key to call inviteUserByEmail
+  - src/components/Navbar.tsx - added isAdmin prop and "Invite User" link (visible only to admins)
+  - src/app/dashboard/layout.tsx - fetches profile.is_admin and passes it to Navbar
+  - .env.example - added SUPABASE_SERVICE_ROLE_KEY and NEXT_PUBLIC_SITE_URL
+- **Learnings for future iterations:**
+  - Admin operations require SUPABASE_SERVICE_ROLE_KEY (server-side only, not NEXT_PUBLIC_*)
+  - Use createClient from @supabase/supabase-js directly for admin client (not @supabase/ssr)
+  - Admin client needs auth config: { autoRefreshToken: false, persistSession: false }
+  - inviteUserByEmail requires redirectTo option for the signup link in email
+  - Server actions ('use server') can access private env vars safely
+  - Admin check should happen both in server component (redirect) and server action (double check)
+  - Admin page uses its own layout (not dashboard layout) to have custom styling
 ---
