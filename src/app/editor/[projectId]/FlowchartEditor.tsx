@@ -13,6 +13,7 @@ import ReactFlow, {
   Edge,
 } from 'reactflow'
 import 'reactflow/dist/style.css'
+import Toolbar from '@/components/editor/Toolbar'
 import type { FlowchartData, FlowchartNode, FlowchartEdge } from '@/types/flowchart'
 
 type FlowchartEditorProps = {
@@ -57,19 +58,54 @@ export default function FlowchartEditor({
     [setEdges]
   )
 
+  // Placeholder handlers - functionality will be added in future stories
+  const handleAddDialogue = useCallback(() => {
+    // TODO: Implement in US-021
+  }, [])
+
+  const handleAddChoice = useCallback(() => {
+    // TODO: Implement in US-023
+  }, [])
+
+  const handleAddVariable = useCallback(() => {
+    // TODO: Implement in US-026
+  }, [])
+
+  const handleSave = useCallback(() => {
+    // TODO: Implement in US-034
+  }, [])
+
+  const handleExport = useCallback(() => {
+    // TODO: Implement in US-035
+  }, [])
+
+  const handleImport = useCallback(() => {
+    // TODO: Implement in US-036
+  }, [])
+
   return (
-    <div className="h-full w-full">
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        onNodesChange={onNodesChange}
-        onEdgesChange={onEdgesChange}
-        onConnect={onConnect}
-        fitView
-      >
-        <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
-        <Controls position="bottom-right" />
-      </ReactFlow>
+    <div className="flex h-full w-full flex-col">
+      <Toolbar
+        onAddDialogue={handleAddDialogue}
+        onAddChoice={handleAddChoice}
+        onAddVariable={handleAddVariable}
+        onSave={handleSave}
+        onExport={handleExport}
+        onImport={handleImport}
+      />
+      <div className="flex-1">
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          onNodesChange={onNodesChange}
+          onEdgesChange={onEdgesChange}
+          onConnect={onConnect}
+          fitView
+        >
+          <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
+          <Controls position="bottom-right" />
+        </ReactFlow>
+      </div>
     </div>
   )
 }
