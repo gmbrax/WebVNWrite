@@ -20,6 +20,7 @@ import 'reactflow/dist/style.css'
 import Toolbar from '@/components/editor/Toolbar'
 import DialogueNode from '@/components/editor/nodes/DialogueNode'
 import ChoiceNode from '@/components/editor/nodes/ChoiceNode'
+import VariableNode from '@/components/editor/nodes/VariableNode'
 import type { FlowchartData, FlowchartNode, FlowchartEdge } from '@/types/flowchart'
 
 type FlowchartEditorProps = {
@@ -56,6 +57,7 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
     () => ({
       dialogue: DialogueNode,
       choice: ChoiceNode,
+      variable: VariableNode,
     }),
     []
   )
