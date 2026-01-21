@@ -4,6 +4,7 @@ import { useCallback } from 'react'
 import ReactFlow, {
   Background,
   BackgroundVariant,
+  Controls,
   useNodesState,
   useEdgesState,
   addEdge,
@@ -67,6 +68,7 @@ export default function FlowchartEditor({
         fitView
       >
         <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
+        <Controls position="bottom-right" />
       </ReactFlow>
     </div>
   )
