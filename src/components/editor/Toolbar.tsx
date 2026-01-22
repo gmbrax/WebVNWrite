@@ -6,6 +6,7 @@ type ToolbarProps = {
   onAddVariable: () => void
   onSave: () => void
   onExport: () => void
+  onExportRenpy: () => void
   onImport: () => void
   isSaving?: boolean
 }
@@ -16,6 +17,7 @@ export default function Toolbar({
   onAddVariable,
   onSave,
   onExport,
+  onExportRenpy,
   onImport,
   isSaving = false,
 }: ToolbarProps) {
@@ -80,6 +82,12 @@ export default function Toolbar({
           className="rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm font-medium text-zinc-700 hover:bg-zinc-50 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 dark:border-zinc-600 dark:bg-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-600 dark:focus:ring-offset-zinc-800"
         >
           Export
+        </button>
+        <button
+          onClick={onExportRenpy}
+          className="rounded border border-purple-400 bg-purple-50 px-3 py-1.5 text-sm font-medium text-purple-700 hover:bg-purple-100 focus:outline-none focus:ring-2 focus:ring-purple-500 focus:ring-offset-2 dark:border-purple-500 dark:bg-purple-900/30 dark:text-purple-300 dark:hover:bg-purple-900/50 dark:focus:ring-offset-zinc-800"
+        >
+          Export to Ren&apos;Py
         </button>
         <button
           onClick={onImport}
