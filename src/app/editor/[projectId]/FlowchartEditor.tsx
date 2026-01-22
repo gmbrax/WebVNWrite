@@ -25,7 +25,8 @@ import DialogueNode from '@/components/editor/nodes/DialogueNode'
 import ChoiceNode from '@/components/editor/nodes/ChoiceNode'
 import VariableNode from '@/components/editor/nodes/VariableNode'
 import ContextMenu, { ContextMenuType } from '@/components/editor/ContextMenu'
-import type { FlowchartData, FlowchartNode, FlowchartEdge } from '@/types/flowchart'
+import ConditionEditor from '@/components/editor/ConditionEditor'
+import type { FlowchartData, FlowchartNode, FlowchartEdge, Condition } from '@/types/flowchart'
 
 type ContextMenuState = {
   x: number
@@ -33,6 +34,11 @@ type ContextMenuState = {
   type: ContextMenuType
   nodeId?: string
   edgeId?: string
+} | null
+
+type ConditionEditorState = {
+  edgeId: string
+  condition?: Condition
 } | null
 
 type FlowchartEditorProps = {
@@ -81,6 +87,7 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
   const { getViewport, screenToFlowPosition } = useReactFlow()
 
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null)
+  const [conditionEditor, setConditionEditor] = useState<ConditionEditorState>(null)
 
   const [nodes, setNodes, onNodesChange] = useNodesState(
     toReactFlowNodes(initialData.nodes)
@@ -290,11 +297,69 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
     setEdges((edges) => edges.filter((e) => e.id !== contextMenu.edgeId))
   }, [contextMenu, setEdges])
 
-  // Add condition to edge (will be implemented in US-031)
+  // Open condition editor for an edge
+  const openConditionEditor = useCallback(
+    (edgeId: string) => {
+      const edge = edges.find((e) => e.id === edgeId)
+      if (!edge) return
+      setConditionEditor({
+        edgeId,
+        condition: edge.data?.condition,
+      })
+    },
+    [edges]
+  )
+
+  // Add condition to edge (opens ConditionEditor modal)
   const handleAddCondition = useCallback(() => {
-    // TODO: Implement in US-031 - will open ConditionEditor modal
-    console.log('Add condition to edge:', contextMenu?.edgeId)
-  }, [contextMenu])
+    if (!contextMenu?.edgeId) return
+    openConditionEditor(contextMenu.edgeId)
+  }, [contextMenu, openConditionEditor])
+
+  // Handle double-click on edge to open condition editor
+  const onEdgeDoubleClick = useCallback(
+    (_event: React.MouseEvent, edge: Edge) => {
+      openConditionEditor(edge.id)
+    },
+    [openConditionEditor]
+  )
+
+  // Save condition to edge
+  const handleSaveCondition = useCallback(
+    (edgeId: string, condition: Condition) => {
+      setEdges((eds) =>
+        eds.map((edge) =>
+          edge.id === edgeId
+            ? { ...edge, data: { ...edge.data, condition } }
+            : edge
+        )
+      )
+      setConditionEditor(null)
+    },
+    [setEdges]
+  )
+
+  // Remove condition from edge
+  const handleRemoveCondition = useCallback(
+    (edgeId: string) => {
+      setEdges((eds) =>
+        eds.map((edge) => {
+          if (edge.id !== edgeId) return edge
+          // Remove condition from data
+          const newData = { ...edge.data }
+          delete newData.condition
+          return { ...edge, data: newData }
+        })
+      )
+      setConditionEditor(null)
+    },
+    [setEdges]
+  )
+
+  // Close condition editor
+  const closeConditionEditor = useCallback(() => {
+    setConditionEditor(null)
+  }, [])
 
   return (
     <div className="flex h-full w-full flex-col">
@@ -318,6 +383,7 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
           onPaneContextMenu={onPaneContextMenu}
           onNodeContextMenu={onNodeContextMenu}
           onEdgeContextMenu={onEdgeContextMenu}
+          onEdgeDoubleClick={onEdgeDoubleClick}
           deleteKeyCode={['Delete', 'Backspace']}
           fitView
         >
@@ -339,6 +405,16 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
             contextMenu.type === 'node' ? handleDeleteNode : handleDeleteEdge
           }
           onAddCondition={handleAddCondition}
+        />
+      )}
+
+      {conditionEditor && (
+        <ConditionEditor
+          edgeId={conditionEditor.edgeId}
+          condition={conditionEditor.condition}
+          onSave={handleSaveCondition}
+          onRemove={handleRemoveCondition}
+          onCancel={closeConditionEditor}
         />
       )}
     </div>
