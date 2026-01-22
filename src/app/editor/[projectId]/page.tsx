@@ -66,6 +66,7 @@ export default async function EditorPage({ params }: PageProps) {
       <div className="flex-1">
         <FlowchartEditor
           projectId={project.id}
+          projectName={project.name}
           initialData={flowchartData}
         />
       </div>
