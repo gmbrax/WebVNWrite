@@ -23,6 +23,7 @@ import DialogueNode from '@/components/editor/nodes/DialogueNode'
 import ChoiceNode from '@/components/editor/nodes/ChoiceNode'
 import VariableNode from '@/components/editor/nodes/VariableNode'
 import ProjectSettingsModal from '@/components/editor/ProjectSettingsModal'
+import { EditorProvider } from '@/components/editor/EditorContext'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable } from '@/types/flowchart'
 
 type FlowchartEditorProps = {
@@ -80,6 +81,31 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
   const [characters, setCharacters] = useState<Character[]>(initialData.characters)
   const [variables, setVariables] = useState<Variable[]>(initialData.variables)
   const [showSettings, setShowSettings] = useState(false)
+
+  const handleAddCharacter = useCallback(
+    (name: string, color: string): string => {
+      const id = nanoid()
+      const newCharacter: Character = { id, name, color }
+      setCharacters((prev) => [...prev, newCharacter])
+      return id
+    },
+    []
+  )
+
+  const handleAddVariableDefinition = useCallback(
+    (name: string, type: 'numeric' | 'string' | 'boolean', initialValue: number | string | boolean): string => {
+      const id = nanoid()
+      const newVariable: Variable = { id, name, type, initialValue }
+      setVariables((prev) => [...prev, newVariable])
+      return id
+    },
+    []
+  )
+
+  const editorContextValue = useMemo(
+    () => ({ characters, onAddCharacter: handleAddCharacter, variables, onAddVariable: handleAddVariableDefinition }),
+    [characters, handleAddCharacter, variables, handleAddVariableDefinition]
+  )
 
   const getCharacterUsageCount = useCallback(
     (characterId: string) => {
@@ -194,44 +220,46 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
   }, [])
 
   return (
-    <div className="flex h-full w-full flex-col">
-      <Toolbar
-        onAddDialogue={handleAddDialogue}
-        onAddChoice={handleAddChoice}
-        onAddVariable={handleAddVariable}
-        onSave={handleSave}
-        onExport={handleExport}
-        onImport={handleImport}
-        onProjectSettings={() => setShowSettings(true)}
-      />
-      <div className="flex-1">
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={nodeTypes}
-          onNodesChange={onNodesChange}
-          onEdgesChange={onEdgesChange}
-          onEdgesDelete={onEdgesDelete}
-          onConnect={onConnect}
-          deleteKeyCode={['Delete', 'Backspace']}
-          fitView
-        >
-          <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
-          <Controls position="bottom-right" />
-        </ReactFlow>
-      </div>
-      {showSettings && (
-        <ProjectSettingsModal
-          characters={characters}
-          variables={variables}
-          onCharactersChange={setCharacters}
-          onVariablesChange={setVariables}
-          onClose={() => setShowSettings(false)}
-          getCharacterUsageCount={getCharacterUsageCount}
-          getVariableUsageCount={getVariableUsageCount}
+    <EditorProvider value={editorContextValue}>
+      <div className="flex h-full w-full flex-col">
+        <Toolbar
+          onAddDialogue={handleAddDialogue}
+          onAddChoice={handleAddChoice}
+          onAddVariable={handleAddVariable}
+          onSave={handleSave}
+          onExport={handleExport}
+          onImport={handleImport}
+          onProjectSettings={() => setShowSettings(true)}
         />
-      )}
-    </div>
+        <div className="flex-1">
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={nodeTypes}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onEdgesDelete={onEdgesDelete}
+            onConnect={onConnect}
+            deleteKeyCode={['Delete', 'Backspace']}
+            fitView
+          >
+            <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
+            <Controls position="bottom-right" />
+          </ReactFlow>
+        </div>
+        {showSettings && (
+          <ProjectSettingsModal
+            characters={characters}
+            variables={variables}
+            onCharactersChange={setCharacters}
+            onVariablesChange={setVariables}
+            onClose={() => setShowSettings(false)}
+            getCharacterUsageCount={getCharacterUsageCount}
+            getVariableUsageCount={getVariableUsageCount}
+          />
+        )}
+      </div>
+    </EditorProvider>
   )
 }
 
