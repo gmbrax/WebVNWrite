@@ -297,6 +297,11 @@ function convertToRenpyFormat(
           }
         }
 
+        // Per-option condition (visibility condition) takes priority over edge condition
+        if (option.condition) {
+          choice.condition = option.condition
+        }
+
         return choice
       })
 
