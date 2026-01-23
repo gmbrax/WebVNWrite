@@ -27,16 +27,14 @@ export class CRDTManager {
     this.edgesMap = this.doc.getMap('edges')
     this.callbacks = callbacks
 
-    // Listen for remote Yjs document changes
+    // Schedule persistence on local Yjs document changes
     this.nodesMap.observe(() => {
       if (this.isApplyingRemote) return
-      this.notifyNodesChange()
       this.schedulePersist()
     })
 
     this.edgesMap.observe(() => {
       if (this.isApplyingRemote) return
-      this.notifyEdgesChange()
       this.schedulePersist()
     })
 
