@@ -24,6 +24,7 @@ import ChoiceNode from '@/components/editor/nodes/ChoiceNode'
 import VariableNode from '@/components/editor/nodes/VariableNode'
 import ProjectSettingsModal from '@/components/editor/ProjectSettingsModal'
 import ConditionEditor from '@/components/editor/ConditionEditor'
+import ExportValidationModal, { type ValidationIssue } from '@/components/editor/ExportValidationModal'
 import { EditorProvider } from '@/components/editor/EditorContext'
 import Toast from '@/components/Toast'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
@@ -229,6 +230,8 @@ function FlowchartEditorInner({ projectId, initialData, needsMigration }: Flowch
   const [showSettings, setShowSettings] = useState(false)
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(migratedData.toastMessage)
+  const [validationIssues, setValidationIssues] = useState<ValidationIssue[] | null>(null)
+  const [warningNodeIds, setWarningNodeIds] = useState<Set<string>>(new Set())
 
   const handleAddCharacter = useCallback(
     (name: string, color: string): string => {
@@ -360,8 +363,92 @@ function FlowchartEditorInner({ projectId, initialData, needsMigration }: Flowch
     // TODO: Implement in US-034
   }, [])
 
+  const performExport = useCallback(() => {
+    // TODO: Actual export logic in US-035
+    setValidationIssues(null)
+    setWarningNodeIds(new Set())
+  }, [])
+
   const handleExport = useCallback(() => {
-    // TODO: Implement in US-035
+    const issues: ValidationIssue[] = []
+    const characterIds = new Set(characters.map((c) => c.id))
+    const variableIds = new Set(variables.map((v) => v.id))
+
+    // Scan nodes for undefined references
+    nodes.forEach((node) => {
+      if (node.type === 'dialogue' && node.data?.characterId) {
+        if (!characterIds.has(node.data.characterId)) {
+          issues.push({
+            nodeId: node.id,
+            nodeType: 'dialogue',
+            contentSnippet: node.data.text
+              ? `"${node.data.text.slice(0, 40)}${node.data.text.length > 40 ? '...' : ''}"`
+              : 'Empty dialogue',
+            undefinedReference: node.data.characterId,
+            referenceType: 'character',
+          })
+        }
+      }
+      if (node.type === 'variable' && node.data?.variableId) {
+        if (!variableIds.has(node.data.variableId)) {
+          issues.push({
+            nodeId: node.id,
+            nodeType: 'variable',
+            contentSnippet: node.data.variableName
+              ? `Variable: ${node.data.variableName}`
+              : 'Variable node',
+            undefinedReference: node.data.variableId,
+            referenceType: 'variable',
+          })
+        }
+      }
+      if (node.type === 'choice' && node.data?.options) {
+        node.data.options.forEach((opt: { id: string; label: string; condition?: { variableId?: string; variableName?: string } }) => {
+          if (opt.condition?.variableId && !variableIds.has(opt.condition.variableId)) {
+            issues.push({
+              nodeId: node.id,
+              nodeType: 'choice',
+              contentSnippet: opt.label
+                ? `Option: "${opt.label.slice(0, 30)}${opt.label.length > 30 ? '...' : ''}"`
+                : 'Choice option',
+              undefinedReference: opt.condition.variableId,
+              referenceType: 'variable',
+            })
+          }
+        })
+      }
+    })
+
+    // Scan edges for undefined variable references in conditions
+    edges.forEach((edge) => {
+      if (edge.data?.condition?.variableId && !variableIds.has(edge.data.condition.variableId)) {
+        issues.push({
+          nodeId: edge.id,
+          nodeType: 'edge',
+          contentSnippet: edge.data.condition.variableName
+            ? `Condition on: ${edge.data.condition.variableName}`
+            : 'Edge condition',
+          undefinedReference: edge.data.condition.variableId,
+          referenceType: 'variable',
+        })
+      }
+    })
+
+    if (issues.length === 0) {
+      performExport()
+    } else {
+      setValidationIssues(issues)
+      setWarningNodeIds(new Set(issues.map((i) => i.nodeId)))
+    }
+  }, [nodes, edges, characters, variables, performExport])
+
+  const handleExportAnyway = useCallback(() => {
+    performExport()
+  }, [performExport])
+
+  const handleExportCancel = useCallback(() => {
+    setValidationIssues(null)
+    setWarningNodeIds(new Set())
   }, [])
 
   const handleImport = useCallback(() => {
@@ -394,6 +481,19 @@ function FlowchartEditorInner({ projectId, initialData, needsMigration }: Flowch
     [setEdges]
   )
 
+  // Apply warning styles to nodes with undefined references
+  const styledNodes = useMemo(
+    () =>
+      warningNodeIds.size === 0
+        ? nodes
+        : nodes.map((node) =>
+            warningNodeIds.has(node.id)
+              ? { ...node, className: 'export-warning-node' }
+              : node
+          ),
+    [nodes, warningNodeIds]
+  )
+
   // Get the selected edge's condition data
   const selectedEdge = useMemo(
     () => (selectedEdgeId ? edges.find((e) => e.id === selectedEdgeId) : null),
@@ -414,7 +514,7 @@ function FlowchartEditorInner({ projectId, initialData, needsMigration }: Flowch
         />
         <div className="flex-1">
           <ReactFlow
-            nodes={nodes}
+            nodes={styledNodes}
             edges={edges}
             nodeTypes={nodeTypes}
             onNodesChange={onNodesChange}
@@ -447,6 +547,13 @@ function FlowchartEditorInner({ projectId, initialData, needsMigration }: Flowch
             condition={selectedEdge.data?.condition}
             onChange={handleConditionChange}
             onClose={() => setSelectedEdgeId(null)}
+          />
+        )}
+        {validationIssues && (
+          <ExportValidationModal
+            issues={validationIssues}
+            onExportAnyway={handleExportAnyway}
+            onCancel={handleExportCancel}
           />
         )}
         {toastMessage && (
