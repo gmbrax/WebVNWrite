@@ -1,11 +1,6 @@
 'use client'
 
-<<<<<<< HEAD
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useRouter } from 'next/navigation'
-=======
 import React, { useCallback, useMemo, useState } from 'react'
->>>>>>> ralph/collaboration-and-character-variables
 import ReactFlow, {
   Background,
   BackgroundVariant,
@@ -32,37 +27,16 @@ import { createClient } from '@/lib/supabase/client'
 import DialogueNode from '@/components/editor/nodes/DialogueNode'
 import ChoiceNode from '@/components/editor/nodes/ChoiceNode'
 import VariableNode from '@/components/editor/nodes/VariableNode'
-<<<<<<< HEAD
-import ConditionalEdge from '@/components/editor/edges/ConditionalEdge'
-import ContextMenu, { ContextMenuType } from '@/components/editor/ContextMenu'
-import ConditionEditor from '@/components/editor/ConditionEditor'
-import type { FlowchartData, FlowchartNode, FlowchartEdge, Condition } from '@/types/flowchart'
-
-// LocalStorage key prefix for draft saves
-const DRAFT_KEY_PREFIX = 'vnwrite-draft-'
-
-// Debounce delay in ms
-const AUTOSAVE_DEBOUNCE_MS = 1000
-
-type ContextMenuState = {
-  x: number
-  y: number
-  type: ContextMenuType
-  nodeId?: string
-  edgeId?: string
-} | null
-
-type ConditionEditorState = {
-  edgeId: string
-  condition?: Condition
-} | null
-=======
 import ProjectSettingsModal from '@/components/editor/ProjectSettingsModal'
 import ConditionEditor from '@/components/editor/ConditionEditor'
+import ExportValidationModal, { type ValidationIssue } from '@/components/editor/ExportValidationModal'
 import { EditorProvider } from '@/components/editor/EditorContext'
 import Toast from '@/components/Toast'
+import { RealtimeConnection, type ConnectionState, type PresenceUser } from '@/lib/collaboration/realtime'
+import { CRDTManager } from '@/lib/collaboration/crdt'
+import { createClient } from '@/lib/supabase/client'
+import ShareModal from '@/components/editor/ShareModal'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
->>>>>>> ralph/collaboration-and-character-variables
 
 type FlowchartEditorProps = {
   projectId: string
@@ -97,314 +71,6 @@ function toReactFlowEdges(edges: FlowchartEdge[]): Edge[] {
   }))
 }
 
-<<<<<<< HEAD
-// Convert React Flow Node type back to our FlowchartNode type
-function fromReactFlowNodes(nodes: Node[]): FlowchartNode[] {
-  return nodes.map((node) => ({
-    id: node.id,
-    type: node.type as 'dialogue' | 'choice' | 'variable',
-    position: node.position,
-    data: node.data,
-  })) as FlowchartNode[]
-}
-
-// Convert React Flow Edge type back to our FlowchartEdge type
-function fromReactFlowEdges(edges: Edge[]): FlowchartEdge[] {
-  return edges.map((edge) => ({
-    id: edge.id,
-    source: edge.source,
-    sourceHandle: edge.sourceHandle ?? undefined,
-    target: edge.target,
-    targetHandle: edge.targetHandle ?? undefined,
-    data: edge.data,
-  }))
-}
-
-// Get LocalStorage key for a project
-function getDraftKey(projectId: string): string {
-  return `${DRAFT_KEY_PREFIX}${projectId}`
-}
-
-// Save draft to LocalStorage
-function saveDraft(projectId: string, data: FlowchartData): void {
-  try {
-    localStorage.setItem(getDraftKey(projectId), JSON.stringify(data))
-  } catch (error) {
-    console.error('Failed to save draft to LocalStorage:', error)
-  }
-}
-
-// Load draft from LocalStorage
-function loadDraft(projectId: string): FlowchartData | null {
-  try {
-    const draft = localStorage.getItem(getDraftKey(projectId))
-    if (!draft) return null
-    return JSON.parse(draft) as FlowchartData
-  } catch (error) {
-    console.error('Failed to load draft from LocalStorage:', error)
-    return null
-  }
-}
-
-// Clear draft from LocalStorage
-export function clearDraft(projectId: string): void {
-  try {
-    localStorage.removeItem(getDraftKey(projectId))
-  } catch (error) {
-    console.error('Failed to clear draft from LocalStorage:', error)
-  }
-}
-
-// Compare two FlowchartData objects for equality
-function flowchartDataEquals(a: FlowchartData, b: FlowchartData): boolean {
-  return JSON.stringify(a) === JSON.stringify(b)
-}
-
-// Validate imported flowchart data structure
-function isValidFlowchartData(data: unknown): data is FlowchartData {
-  if (!data || typeof data !== 'object') return false
-  const obj = data as Record<string, unknown>
-  if (!Array.isArray(obj.nodes)) return false
-  if (!Array.isArray(obj.edges)) return false
-  return true
-}
-
-// Ren'Py export types
-type RenpyDialogueNode = {
-  type: 'dialogue'
-  speaker: string
-  text: string
-  next?: string
-  condition?: Condition
-}
-
-type RenpyMenuChoice = {
-  label: string
-  next?: string
-  condition?: Condition
-}
-
-type RenpyMenuNode = {
-  type: 'menu'
-  prompt: string
-  choices: RenpyMenuChoice[]
-}
-
-type RenpyVariableNode = {
-  type: 'variable'
-  name: string
-  operation: 'set' | 'add' | 'subtract'
-  value: number
-  next?: string
-  condition?: Condition
-}
-
-type RenpyNode = RenpyDialogueNode | RenpyMenuNode | RenpyVariableNode
-
-type RenpyExport = {
-  projectName: string
-  exportedAt: string
-  sections: Record<string, RenpyNode[]>
-}
-
-// Find the first node (node with no incoming edges)
-function findFirstNode(nodes: FlowchartNode[], edges: FlowchartEdge[]): FlowchartNode | null {
-  const targetIds = new Set(edges.map((e) => e.target))
-  const startNodes = nodes.filter((n) => !targetIds.has(n.id))
-  // Return the first start node, or the first node if all have incoming edges
-  return startNodes[0] || nodes[0] || null
-}
-
-// Get outgoing edge from a node (for dialogue and variable nodes)
-function getOutgoingEdge(nodeId: string, edges: FlowchartEdge[], sourceHandle?: string): FlowchartEdge | undefined {
-  return edges.find((e) => e.source === nodeId && (sourceHandle === undefined || e.sourceHandle === sourceHandle))
-}
-
-// Get all outgoing edges from a node (for choice nodes)
-function getOutgoingEdges(nodeId: string, edges: FlowchartEdge[]): FlowchartEdge[] {
-  return edges.filter((e) => e.source === nodeId)
-}
-
-// Convert flowchart to Ren'Py format using graph traversal
-function convertToRenpyFormat(
-  nodes: FlowchartNode[],
-  edges: FlowchartEdge[],
-  projectName: string
-): RenpyExport {
-  const nodeMap = new Map<string, FlowchartNode>(nodes.map((n) => [n.id, n]))
-  const visited = new Set<string>()
-  const sections: Record<string, RenpyNode[]> = {}
-  let currentSectionName = 'start'
-  let currentSection: RenpyNode[] = []
-
-  // Helper to get or create a label for a node
-  const nodeLabels = new Map<string, string>()
-  let labelCounter = 0
-
-  function getNodeLabel(nodeId: string): string {
-    if (!nodeLabels.has(nodeId)) {
-      const node = nodeMap.get(nodeId)
-      if (node?.type === 'dialogue' && node.data.speaker) {
-        // Use speaker name as part of label if available
-        nodeLabels.set(nodeId, `section_${node.data.speaker.toLowerCase().replace(/\s+/g, '_')}_${labelCounter++}`)
-      } else {
-        nodeLabels.set(nodeId, `section_${labelCounter++}`)
-      }
-    }
-    return nodeLabels.get(nodeId)!
-  }
-
-  // Process a node and its successors
-  function processNode(nodeId: string): void {
-    if (visited.has(nodeId)) return
-    visited.add(nodeId)
-
-    const node = nodeMap.get(nodeId)
-    if (!node) return
-
-    if (node.type === 'dialogue') {
-      const outgoingEdge = getOutgoingEdge(nodeId, edges)
-      const renpyNode: RenpyDialogueNode = {
-        type: 'dialogue',
-        speaker: node.data.speaker || '',
-        text: node.data.text,
-      }
-
-      if (outgoingEdge) {
-        // Check if target node is already visited (creates a jump)
-        if (visited.has(outgoingEdge.target)) {
-          renpyNode.next = getNodeLabel(outgoingEdge.target)
-        } else {
-          renpyNode.next = outgoingEdge.target
-        }
-        if (outgoingEdge.data?.condition) {
-          renpyNode.condition = outgoingEdge.data.condition
-        }
-      }
-
-      currentSection.push(renpyNode)
-
-      // Process next node if not visited
-      if (outgoingEdge && !visited.has(outgoingEdge.target)) {
-        processNode(outgoingEdge.target)
-      }
-    } else if (node.type === 'choice') {
-      const outgoingEdges = getOutgoingEdges(nodeId, edges)
-
-      // Map options to their corresponding edges
-      const choices: RenpyMenuChoice[] = node.data.options.map((option, index) => {
-        // Find edge for this option handle
-        const optionEdge = outgoingEdges.find((e) => e.sourceHandle === `option-${index}`)
-        const choice: RenpyMenuChoice = {
-          label: option.label || `Option ${index + 1}`,
-        }
-
-        if (optionEdge) {
-          // If target is visited, use label; otherwise use target id
-          if (visited.has(optionEdge.target)) {
-            choice.next = getNodeLabel(optionEdge.target)
-          } else {
-            choice.next = optionEdge.target
-          }
-          if (optionEdge.data?.condition) {
-            choice.condition = optionEdge.data.condition
-          }
-        }
-
-        // Per-option condition (visibility condition) takes priority over edge condition
-        if (option.condition) {
-          choice.condition = option.condition
-        }
-
-        return choice
-      })
-
-      const renpyNode: RenpyMenuNode = {
-        type: 'menu',
-        prompt: node.data.prompt || '',
-        choices,
-      }
-
-      currentSection.push(renpyNode)
-
-      // Save current section before processing branches
-      sections[currentSectionName] = currentSection
-
-      // Process each branch in a new section
-      for (const choice of choices) {
-        if (choice.next && !visited.has(choice.next)) {
-          const targetNode = nodeMap.get(choice.next)
-          if (targetNode) {
-            // Start new section for this branch
-            currentSectionName = getNodeLabel(choice.next)
-            currentSection = []
-            processNode(choice.next)
-            if (currentSection.length > 0) {
-              sections[currentSectionName] = currentSection
-            }
-          }
-        }
-      }
-    } else if (node.type === 'variable') {
-      const outgoingEdge = getOutgoingEdge(nodeId, edges)
-      const renpyNode: RenpyVariableNode = {
-        type: 'variable',
-        name: node.data.variableName,
-        operation: node.data.operation,
-        value: node.data.value,
-      }
-
-      if (outgoingEdge) {
-        if (visited.has(outgoingEdge.target)) {
-          renpyNode.next = getNodeLabel(outgoingEdge.target)
-        } else {
-          renpyNode.next = outgoingEdge.target
-        }
-        if (outgoingEdge.data?.condition) {
-          renpyNode.condition = outgoingEdge.data.condition
-        }
-      }
-
-      currentSection.push(renpyNode)
-
-      if (outgoingEdge && !visited.has(outgoingEdge.target)) {
-        processNode(outgoingEdge.target)
-      }
-    }
-  }
-
-  // Find and process starting from the first node
-  const firstNode = findFirstNode(nodes, edges)
-  if (firstNode) {
-    processNode(firstNode.id)
-    // Save the final section if it has content
-    if (currentSection.length > 0 && !sections[currentSectionName]) {
-      sections[currentSectionName] = currentSection
-    }
-  }
-
-  // Replace node IDs in next fields with proper labels
-  for (const sectionNodes of Object.values(sections)) {
-    for (const renpyNode of sectionNodes) {
-      if (renpyNode.type === 'dialogue' || renpyNode.type === 'variable') {
-        if (renpyNode.next && nodeLabels.has(renpyNode.next)) {
-          renpyNode.next = nodeLabels.get(renpyNode.next)
-        }
-      } else if (renpyNode.type === 'menu') {
-        for (const choice of renpyNode.choices) {
-          if (choice.next && nodeLabels.has(choice.next)) {
-            choice.next = nodeLabels.get(choice.next)
-          }
-        }
-      }
-    }
-  }
-
-  return {
-    projectName,
-    exportedAt: new Date().toISOString(),
-    sections,
-=======
 const RANDOM_COLORS = [
   '#EF4444', '#F97316', '#F59E0B', '#10B981',
   '#3B82F6', '#8B5CF6', '#EC4899', '#14B8A6',
@@ -542,16 +208,11 @@ function computeMigration(initialData: FlowchartData, shouldMigrate: boolean) {
     nodes: migratedNodes,
     edges: migratedEdges,
     toastMessage: `Auto-imported ${parts.join(' and ')} from existing data`,
->>>>>>> ralph/collaboration-and-character-variables
   }
 }
 
 // Inner component that uses useReactFlow hook
-<<<<<<< HEAD
-function FlowchartEditorInner({ projectId, projectName, initialData }: FlowchartEditorProps) {
-=======
 function FlowchartEditorInner({ projectId, initialData, needsMigration }: FlowchartEditorProps) {
->>>>>>> ralph/collaboration-and-character-variables
   // Define custom node types - memoized to prevent re-renders
   const nodeTypes: NodeTypes = useMemo(
     () => ({
@@ -619,8 +280,104 @@ function FlowchartEditorInner({ projectId, initialData, needsMigration }: Flowch
   const [characters, setCharacters] = useState<Character[]>(migratedData.characters)
   const [variables, setVariables] = useState<Variable[]>(migratedData.variables)
   const [showSettings, setShowSettings] = useState(false)
+  const [showShare, setShowShare] = useState(false)
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(migratedData.toastMessage)
+  const [validationIssues, setValidationIssues] = useState<ValidationIssue[] | null>(null)
+  const [warningNodeIds, setWarningNodeIds] = useState<Set<string>>(new Set())
+  const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected')
+  const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([])
+  const realtimeRef = useRef<RealtimeConnection | null>(null)
+  const crdtRef = useRef<CRDTManager | null>(null)
+  const isRemoteUpdateRef = useRef(false)
+
+  // Initialize CRDT manager and connect to Supabase Realtime channel on mount
+  useEffect(() => {
+    const supabase = createClient()
+
+    const crdtManager = new CRDTManager({
+      onNodesChange: (crdtNodes: FlowchartNode[]) => {
+        isRemoteUpdateRef.current = true
+        setNodes(toReactFlowNodes(crdtNodes))
+        isRemoteUpdateRef.current = false
+      },
+      onEdgesChange: (crdtEdges: FlowchartEdge[]) => {
+        isRemoteUpdateRef.current = true
+        setEdges(toReactFlowEdges(crdtEdges))
+        isRemoteUpdateRef.current = false
+      },
+      onPersist: async (persistNodes: FlowchartNode[], persistEdges: FlowchartEdge[]) => {
+        try {
+          await supabase
+            .from('projects')
+            .update({
+              flowchart_data: {
+                nodes: persistNodes,
+                edges: persistEdges,
+                characters,
+                variables,
+              },
+            })
+            .eq('id', projectId)
+        } catch {
+          // Persistence failure is non-critical; will retry on next change
+        }
+      },
+    })
+
+    // Initialize CRDT document from initial data
+    crdtManager.initializeFromData(migratedData.nodes, migratedData.edges)
+    crdtRef.current = crdtManager
+
+    const connection = new RealtimeConnection(projectId, userId, userDisplayName, {
+      onConnectionStateChange: setConnectionState,
+      onPresenceSync: setPresenceUsers,
+      onChannelSubscribed: (channel) => {
+        crdtManager.connectChannel(channel)
+      },
+    })
+    realtimeRef.current = connection
+    connection.connect()
+
+    return () => {
+      connection.disconnect()
+      realtimeRef.current = null
+      crdtManager.destroy()
+      crdtRef.current = null
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, userId, userDisplayName])
+
+  // Sync local React Flow state changes to CRDT (skip remote-originated updates)
+  const nodesForCRDT = useMemo(() => {
+    return nodes.map((node) => ({
+      id: node.id,
+      type: node.type as 'dialogue' | 'choice' | 'variable',
+      position: node.position,
+      data: node.data,
+    })) as FlowchartNode[]
+  }, [nodes])
+
+  const edgesForCRDT = useMemo(() => {
+    return edges.map((edge) => ({
+      id: edge.id,
+      source: edge.source,
+      sourceHandle: edge.sourceHandle,
+      target: edge.target,
+      targetHandle: edge.targetHandle,
+      data: edge.data,
+    })) as FlowchartEdge[]
+  }, [edges])
+
+  useEffect(() => {
+    if (isRemoteUpdateRef.current) return
+    crdtRef.current?.updateNodes(nodesForCRDT)
+  }, [nodesForCRDT])
+
+  useEffect(() => {
+    if (isRemoteUpdateRef.current) return
+    crdtRef.current?.updateEdges(edgesForCRDT)
+  }, [edgesForCRDT])
 
   const handleAddCharacter = useCallback(
     (name: string, color: string): string => {
@@ -1047,6 +804,19 @@ function FlowchartEditorInner({ projectId, initialData, needsMigration }: Flowch
     [setEdges]
   )
 
+  // Apply warning styles to nodes with undefined references
+  const styledNodes = useMemo(
+    () =>
+      warningNodeIds.size === 0
+        ? nodes
+        : nodes.map((node) =>
+            warningNodeIds.has(node.id)
+              ? { ...node, className: 'export-warning-node' }
+              : node
+          ),
+    [nodes, warningNodeIds]
+  )
+
   // Get the selected edge's condition data
   const selectedEdge = useMemo(
     () => (selectedEdgeId ? edges.find((e) => e.id === selectedEdgeId) : null),
@@ -1064,10 +834,13 @@ function FlowchartEditorInner({ projectId, initialData, needsMigration }: Flowch
           onExport={handleExport}
           onImport={handleImport}
           onProjectSettings={() => setShowSettings(true)}
+          onShare={() => setShowShare(true)}
+          connectionState={connectionState}
+          presenceUsers={presenceUsers}
         />
         <div className="flex-1">
           <ReactFlow
-            nodes={nodes}
+            nodes={styledNodes}
             edges={edges}
             nodeTypes={nodeTypes}
             onNodesChange={onNodesChange}
@@ -1094,12 +867,26 @@ function FlowchartEditorInner({ projectId, initialData, needsMigration }: Flowch
             getVariableUsageCount={getVariableUsageCount}
           />
         )}
+        {showShare && (
+          <ShareModal
+            projectId={projectId}
+            isOwner={isOwner}
+            onClose={() => setShowShare(false)}
+          />
+        )}
         {selectedEdge && (
           <ConditionEditor
             edgeId={selectedEdge.id}
             condition={selectedEdge.data?.condition}
             onChange={handleConditionChange}
             onClose={() => setSelectedEdgeId(null)}
+          />
+        )}
+        {validationIssues && (
+          <ExportValidationModal
+            issues={validationIssues}
+            onExportAnyway={handleExportAnyway}
+            onCancel={handleExportCancel}
           />
         )}
         {toastMessage && (
