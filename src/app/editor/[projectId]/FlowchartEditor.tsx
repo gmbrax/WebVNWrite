@@ -25,11 +25,13 @@ import VariableNode from '@/components/editor/nodes/VariableNode'
 import ProjectSettingsModal from '@/components/editor/ProjectSettingsModal'
 import ConditionEditor from '@/components/editor/ConditionEditor'
 import { EditorProvider } from '@/components/editor/EditorContext'
+import Toast from '@/components/Toast'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
 
 type FlowchartEditorProps = {
   projectId: string
   initialData: FlowchartData
+  needsMigration?: boolean
 }
 
 // Convert our FlowchartNode type to React Flow Node type
@@ -58,8 +60,148 @@ function toReactFlowEdges(edges: FlowchartEdge[]): Edge[] {
   }))
 }
 
+const RANDOM_COLORS = [
+  '#EF4444', '#F97316', '#F59E0B', '#10B981',
+  '#3B82F6', '#8B5CF6', '#EC4899', '#14B8A6',
+  '#6366F1', '#F43F5E', '#84CC16', '#06B6D4',
+]
+
+function randomHexColor(): string {
+  return RANDOM_COLORS[Math.floor(Math.random() * RANDOM_COLORS.length)]
+}
+
+// Compute auto-migration of existing free-text values to character/variable definitions
+function computeMigration(initialData: FlowchartData, shouldMigrate: boolean) {
+  if (!shouldMigrate) {
+    return {
+      characters: initialData.characters,
+      variables: initialData.variables,
+      nodes: initialData.nodes,
+      edges: initialData.edges,
+      toastMessage: null as string | null,
+    }
+  }
+
+  // Collect unique speaker names from dialogue nodes
+  const speakerNames = new Set<string>()
+  initialData.nodes.forEach((node) => {
+    if (node.type === 'dialogue' && node.data?.speaker) {
+      speakerNames.add(node.data.speaker)
+    }
+  })
+
+  // Create character definitions from unique speaker names
+  const newCharacters: Character[] = []
+  const speakerToCharacterId = new Map<string, string>()
+  speakerNames.forEach((name) => {
+    const id = nanoid()
+    newCharacters.push({ id, name, color: randomHexColor() })
+    speakerToCharacterId.set(name, id)
+  })
+
+  // Collect unique variable names from variable nodes, edge conditions, and choice option conditions
+  const variableNames = new Set<string>()
+  initialData.nodes.forEach((node) => {
+    if (node.type === 'variable' && node.data.variableName) {
+      variableNames.add(node.data.variableName)
+    }
+    if (node.type === 'choice' && node.data.options) {
+      node.data.options.forEach((opt) => {
+        if (opt.condition?.variableName) {
+          variableNames.add(opt.condition.variableName)
+        }
+      })
+    }
+  })
+  initialData.edges.forEach((edge) => {
+    if (edge.data?.condition?.variableName) {
+      variableNames.add(edge.data.condition.variableName)
+    }
+  })
+
+  // Create variable definitions from unique variable names
+  const newVariables: Variable[] = []
+  const varNameToId = new Map<string, string>()
+  variableNames.forEach((name) => {
+    const id = nanoid()
+    newVariables.push({ id, name, type: 'numeric', initialValue: 0 })
+    varNameToId.set(name, id)
+  })
+
+  // If nothing to migrate, return original data
+  if (newCharacters.length === 0 && newVariables.length === 0) {
+    return {
+      characters: initialData.characters,
+      variables: initialData.variables,
+      nodes: initialData.nodes,
+      edges: initialData.edges,
+      toastMessage: null as string | null,
+    }
+  }
+
+  // Update nodes with characterId/variableId references
+  const migratedNodes = initialData.nodes.map((node) => {
+    if (node.type === 'dialogue' && node.data.speaker) {
+      const characterId = speakerToCharacterId.get(node.data.speaker)
+      if (characterId) {
+        return { ...node, data: { ...node.data, characterId } }
+      }
+    }
+    if (node.type === 'variable' && node.data.variableName) {
+      const variableId = varNameToId.get(node.data.variableName)
+      if (variableId) {
+        return { ...node, data: { ...node.data, variableId } }
+      }
+    }
+    if (node.type === 'choice' && node.data.options) {
+      const updatedOptions = node.data.options.map((opt) => {
+        if (opt.condition?.variableName) {
+          const variableId = varNameToId.get(opt.condition.variableName)
+          if (variableId) {
+            return { ...opt, condition: { ...opt.condition, variableId } }
+          }
+        }
+        return opt
+      })
+      return { ...node, data: { ...node.data, options: updatedOptions } }
+    }
+    return node
+  }) as typeof initialData.nodes
+
+  // Update edges with variableId references
+  const migratedEdges = initialData.edges.map((edge) => {
+    if (edge.data?.condition?.variableName) {
+      const variableId = varNameToId.get(edge.data.condition.variableName)
+      if (variableId) {
+        return {
+          ...edge,
+          data: { ...edge.data, condition: { ...edge.data.condition, variableId } },
+        }
+      }
+    }
+    return edge
+  })
+
+  // Build toast message
+  const parts: string[] = []
+  if (newCharacters.length > 0) {
+    parts.push(`${newCharacters.length} character${newCharacters.length > 1 ? 's' : ''}`)
+  }
+  if (newVariables.length > 0) {
+    parts.push(`${newVariables.length} variable${newVariables.length > 1 ? 's' : ''}`)
+  }
+
+  return {
+    characters: newCharacters,
+    variables: newVariables,
+    nodes: migratedNodes,
+    edges: migratedEdges,
+    toastMessage: `Auto-imported ${parts.join(' and ')} from existing data`,
+  }
+}
+
 // Inner component that uses useReactFlow hook
-function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
+function FlowchartEditorInner({ initialData, needsMigration }: FlowchartEditorProps) {
   // Define custom node types - memoized to prevent re-renders
   const nodeTypes: NodeTypes = useMemo(
     () => ({
@@ -72,17 +214,21 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
 
   const { getViewport } = useReactFlow()
 
+  // Compute migrated data once on first render using a lazy state initializer
+  const [migratedData] = useState(() => computeMigration(initialData, !!needsMigration))
+
   const [nodes, setNodes, onNodesChange] = useNodesState(
-    toReactFlowNodes(initialData.nodes)
+    toReactFlowNodes(migratedData.nodes)
   )
   const [edges, setEdges, onEdgesChange] = useEdgesState(
-    toReactFlowEdges(initialData.edges)
+    toReactFlowEdges(migratedData.edges)
   )
 
-  const [characters, setCharacters] = useState<Character[]>(initialData.characters)
-  const [variables, setVariables] = useState<Variable[]>(initialData.variables)
+  const [characters, setCharacters] = useState<Character[]>(migratedData.characters)
+  const [variables, setVariables] = useState<Variable[]>(migratedData.variables)
   const [showSettings, setShowSettings] = useState(false)
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
+  const [toastMessage, setToastMessage] = useState<string | null>(migratedData.toastMessage)
 
   const handleAddCharacter = useCallback(
     (name: string, color: string): string => {
@@ -300,6 +446,13 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
             condition={selectedEdge.data?.condition}
             onChange={handleConditionChange}
             onClose={() => setSelectedEdgeId(null)}
+          />
+        )}
+        {toastMessage && (
+          <Toast
+            message={toastMessage}
+            type="success"
+            onClose={() => setToastMessage(null)}
           />
         )}
       </div>
