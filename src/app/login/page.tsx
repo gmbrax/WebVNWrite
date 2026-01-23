@@ -1,5 +1,6 @@
 import { Suspense } from 'react'
 import LoginForm from './LoginForm'
+import PasswordResetModal from '@/components/PasswordResetModal'
 
 export default function LoginPage() {
   return (
@@ -18,6 +19,7 @@ export default function LoginPage() {
       >
         <LoginForm />
       </Suspense>
+      <PasswordResetModal />
     </div>
   )
 }
