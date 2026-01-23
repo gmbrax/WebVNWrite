@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useMemo } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import ReactFlow, {
   Background,
   BackgroundVariant,
@@ -22,7 +22,8 @@ import Toolbar from '@/components/editor/Toolbar'
 import DialogueNode from '@/components/editor/nodes/DialogueNode'
 import ChoiceNode from '@/components/editor/nodes/ChoiceNode'
 import VariableNode from '@/components/editor/nodes/VariableNode'
-import type { FlowchartData, FlowchartNode, FlowchartEdge } from '@/types/flowchart'
+import ProjectSettingsModal from '@/components/editor/ProjectSettingsModal'
+import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable } from '@/types/flowchart'
 
 type FlowchartEditorProps = {
   projectId: string
@@ -74,6 +75,30 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
   )
   const [edges, setEdges, onEdgesChange] = useEdgesState(
     toReactFlowEdges(initialData.edges)
+  )
+
+  const [characters, setCharacters] = useState<Character[]>(initialData.characters)
+  const [variables, setVariables] = useState<Variable[]>(initialData.variables)
+  const [showSettings, setShowSettings] = useState(false)
+
+  const getCharacterUsageCount = useCallback(
+    (characterId: string) => {
+      return nodes.filter((n) => n.type === 'dialogue' && n.data?.characterId === characterId).length
+    },
+    [nodes]
+  )
+
+  const getVariableUsageCount = useCallback(
+    (variableId: string) => {
+      const nodeCount = nodes.filter(
+        (n) => n.type === 'variable' && n.data?.variableId === variableId
+      ).length
+      const edgeCount = edges.filter(
+        (e) => e.data?.condition?.variableId === variableId
+      ).length
+      return nodeCount + edgeCount
+    },
+    [nodes, edges]
   )
 
   const onConnect = useCallback(
@@ -177,6 +202,7 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
         onSave={handleSave}
         onExport={handleExport}
         onImport={handleImport}
+        onProjectSettings={() => setShowSettings(true)}
       />
       <div className="flex-1">
         <ReactFlow
@@ -194,6 +220,17 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
           <Controls position="bottom-right" />
         </ReactFlow>
       </div>
+      {showSettings && (
+        <ProjectSettingsModal
+          characters={characters}
+          variables={variables}
+          onCharactersChange={setCharacters}
+          onVariablesChange={setVariables}
+          onClose={() => setShowSettings(false)}
+          getCharacterUsageCount={getCharacterUsageCount}
+          getVariableUsageCount={getVariableUsageCount}
+        />
+      )}
     </div>
   )
 }
