@@ -11,6 +11,7 @@ export type PresenceUser = {
 type RealtimeCallbacks = {
   onConnectionStateChange: (state: ConnectionState) => void
   onPresenceSync?: (users: PresenceUser[]) => void
+  onChannelSubscribed?: (channel: RealtimeChannel) => void
 }
 
 const HEARTBEAT_INTERVAL_MS = 30_000
@@ -75,6 +76,10 @@ export class RealtimeConnection {
             userId: this.userId,
             displayName: this.displayName,
           })
+          // Notify that the channel is ready for CRDT sync
+          if (this.channel) {
+            this.callbacks.onChannelSubscribed?.(this.channel)
+          }
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
           this.callbacks.onConnectionStateChange('reconnecting')
           this.scheduleReconnect()

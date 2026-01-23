@@ -28,6 +28,8 @@ import ExportValidationModal, { type ValidationIssue } from '@/components/editor
 import { EditorProvider } from '@/components/editor/EditorContext'
 import Toast from '@/components/Toast'
 import { RealtimeConnection, type ConnectionState, type PresenceUser } from '@/lib/collaboration/realtime'
+import { CRDTManager } from '@/lib/collaboration/crdt'
+import { createClient } from '@/lib/supabase/client'
 import ShareModal from '@/components/editor/ShareModal'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
 
@@ -241,12 +243,53 @@ function FlowchartEditorInner({ projectId, userId, userDisplayName, isOwner, ini
   const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected')
   const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([])
   const realtimeRef = useRef<RealtimeConnection | null>(null)
+  const crdtRef = useRef<CRDTManager | null>(null)
+  const isRemoteUpdateRef = useRef(false)
 
-  // Connect to Supabase Realtime channel on mount, disconnect on unmount
+  // Initialize CRDT manager and connect to Supabase Realtime channel on mount
   useEffect(() => {
+    const supabase = createClient()
+
+    const crdtManager = new CRDTManager({
+      onNodesChange: (crdtNodes: FlowchartNode[]) => {
+        isRemoteUpdateRef.current = true
+        setNodes(toReactFlowNodes(crdtNodes))
+        isRemoteUpdateRef.current = false
+      },
+      onEdgesChange: (crdtEdges: FlowchartEdge[]) => {
+        isRemoteUpdateRef.current = true
+        setEdges(toReactFlowEdges(crdtEdges))
+        isRemoteUpdateRef.current = false
+      },
+      onPersist: async (persistNodes: FlowchartNode[], persistEdges: FlowchartEdge[]) => {
+        try {
+          await supabase
+            .from('projects')
+            .update({
+              flowchart_data: {
+                nodes: persistNodes,
+                edges: persistEdges,
+                characters,
+                variables,
+              },
+            })
+            .eq('id', projectId)
+        } catch {
+          // Persistence failure is non-critical; will retry on next change
+        }
+      },
+    })
+
+    // Initialize CRDT document from initial data
+    crdtManager.initializeFromData(migratedData.nodes, migratedData.edges)
+    crdtRef.current = crdtManager
+
     const connection = new RealtimeConnection(projectId, userId, userDisplayName, {
       onConnectionStateChange: setConnectionState,
       onPresenceSync: setPresenceUsers,
+      onChannelSubscribed: (channel) => {
+        crdtManager.connectChannel(channel)
+      },
     })
     realtimeRef.current = connection
     connection.connect()
@@ -254,8 +297,42 @@ function FlowchartEditorInner({ projectId, userId, userDisplayName, isOwner, ini
     return () => {
       connection.disconnect()
       realtimeRef.current = null
+      crdtManager.destroy()
+      crdtRef.current = null
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, userId, userDisplayName])
+
+  // Sync local React Flow state changes to CRDT (skip remote-originated updates)
+  const nodesForCRDT = useMemo(() => {
+    return nodes.map((node) => ({
+      id: node.id,
+      type: node.type as 'dialogue' | 'choice' | 'variable',
+      position: node.position,
+      data: node.data,
+    })) as FlowchartNode[]
+  }, [nodes])
+
+  const edgesForCRDT = useMemo(() => {
+    return edges.map((edge) => ({
+      id: edge.id,
+      source: edge.source,
+      sourceHandle: edge.sourceHandle,
+      target: edge.target,
+      targetHandle: edge.targetHandle,
+      data: edge.data,
+    })) as FlowchartEdge[]
+  }, [edges])
+
+  useEffect(() => {
+    if (isRemoteUpdateRef.current) return
+    crdtRef.current?.updateNodes(nodesForCRDT)
+  }, [nodesForCRDT])
+
+  useEffect(() => {
+    if (isRemoteUpdateRef.current) return
+    crdtRef.current?.updateEdges(edgesForCRDT)
+  }, [edgesForCRDT])
 
   const handleAddCharacter = useCallback(
     (name: string, color: string): string => {
