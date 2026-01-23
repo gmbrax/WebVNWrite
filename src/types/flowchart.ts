@@ -4,13 +4,6 @@ export type Position = {
   y: number;
 };
 
-<<<<<<< HEAD
-// Condition type for conditional edges and choice options
-export type Condition = {
-  variableName: string;
-  operator: '>' | '<' | '==' | '>=' | '<=' | '!=';
-  value: number;
-=======
 // Character type: represents a defined character in the project
 export type Character = {
   id: string;
@@ -34,7 +27,6 @@ export type Condition = {
   variableId?: string;
   operator: '>' | '<' | '==' | '>=' | '<=' | '!=';
   value: number | string | boolean;
->>>>>>> ralph/collaboration-and-character-variables
 };
 
 // DialogueNode type: represents character speech/dialogue
