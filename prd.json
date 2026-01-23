@@ -181,7 +181,7 @@
         "Typecheck passes"
       ],
       "priority": 10,
-      "passes": false,
+      "passes": true,
       "notes": "Dependencies: US-054, US-058, US-059"
     },
     {
