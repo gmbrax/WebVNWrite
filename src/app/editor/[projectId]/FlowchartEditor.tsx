@@ -124,7 +124,15 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
       const edgeCount = edges.filter(
         (e) => e.data?.condition?.variableId === variableId
       ).length
-      return nodeCount + edgeCount
+      const choiceOptionCount = nodes.filter(
+        (n) => n.type === 'choice'
+      ).reduce((count, n) => {
+        const options = n.data?.options || []
+        return count + options.filter(
+          (opt: { condition?: { variableId?: string } }) => opt.condition?.variableId === variableId
+        ).length
+      }, 0)
+      return nodeCount + edgeCount + choiceOptionCount
     },
     [nodes, edges]
   )
