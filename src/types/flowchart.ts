@@ -4,22 +4,51 @@ export type Position = {
   y: number;
 };
 
+<<<<<<< HEAD
 // Condition type for conditional edges and choice options
 export type Condition = {
   variableName: string;
   operator: '>' | '<' | '==' | '>=' | '<=' | '!=';
   value: number;
+=======
+// Character type: represents a defined character in the project
+export type Character = {
+  id: string;
+  name: string;
+  color: string; // hex color
+  description?: string;
+};
+
+// Variable type: represents a defined variable in the project
+export type Variable = {
+  id: string;
+  name: string;
+  type: 'numeric' | 'string' | 'boolean';
+  initialValue: number | string | boolean;
+  description?: string;
+};
+
+// Condition type for conditional edges and choice options
+export type Condition = {
+  variableName: string;
+  variableId?: string;
+  operator: '>' | '<' | '==' | '>=' | '<=' | '!=';
+  value: number | string | boolean;
+>>>>>>> ralph/collaboration-and-character-variables
 };
 
 // DialogueNode type: represents character speech/dialogue
+export type DialogueNodeData = {
+  speaker?: string;
+  characterId?: string;
+  text: string;
+};
+
 export type DialogueNode = {
   id: string;
   type: 'dialogue';
   position: Position;
-  data: {
-    speaker?: string;
-    text: string;
-  };
+  data: DialogueNodeData;
 };
 
 // Choice option type for ChoiceNode
@@ -41,15 +70,18 @@ export type ChoiceNode = {
 };
 
 // VariableNode type: represents variable operations
+export type VariableNodeData = {
+  variableName: string;
+  variableId?: string;
+  operation: 'set' | 'add' | 'subtract';
+  value: number;
+};
+
 export type VariableNode = {
   id: string;
   type: 'variable';
   position: Position;
-  data: {
-    variableName: string;
-    operation: 'set' | 'add' | 'subtract';
-    value: number;
-  };
+  data: VariableNodeData;
 };
 
 // Union type for all node types
@@ -71,4 +103,6 @@ export type FlowchartEdge = {
 export type FlowchartData = {
   nodes: FlowchartNode[];
   edges: FlowchartEdge[];
+  characters: Character[];
+  variables: Variable[];
 };
