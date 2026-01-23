@@ -75,7 +75,7 @@ export type Condition = {
   variableName: string;
   variableId?: string;
   operator: '>' | '<' | '==' | '>=' | '<=' | '!=';
-  value: number;
+  value: number | string | boolean;
 };
 
 // FlowchartEdge type: represents connections between nodes

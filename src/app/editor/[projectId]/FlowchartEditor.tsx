@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useMemo, useState } from 'react'
+import React, { useCallback, useMemo, useState } from 'react'
 import ReactFlow, {
   Background,
   BackgroundVariant,
@@ -23,8 +23,9 @@ import DialogueNode from '@/components/editor/nodes/DialogueNode'
 import ChoiceNode from '@/components/editor/nodes/ChoiceNode'
 import VariableNode from '@/components/editor/nodes/VariableNode'
 import ProjectSettingsModal from '@/components/editor/ProjectSettingsModal'
+import ConditionEditor from '@/components/editor/ConditionEditor'
 import { EditorProvider } from '@/components/editor/EditorContext'
-import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable } from '@/types/flowchart'
+import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
 
 type FlowchartEditorProps = {
   projectId: string
@@ -81,6 +82,7 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
   const [characters, setCharacters] = useState<Character[]>(initialData.characters)
   const [variables, setVariables] = useState<Variable[]>(initialData.variables)
   const [showSettings, setShowSettings] = useState(false)
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
 
   const handleAddCharacter = useCallback(
     (name: string, color: string): string => {
@@ -219,6 +221,31 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
     console.log('Deleted edges:', deletedEdges.map((e) => e.id))
   }, [])
 
+  // Handle edge click to open condition editor
+  const onEdgeClick = useCallback((_event: React.MouseEvent, edge: Edge) => {
+    setSelectedEdgeId(edge.id)
+  }, [])
+
+  // Handle condition change from ConditionEditor
+  const handleConditionChange = useCallback(
+    (edgeId: string, condition: Condition | undefined) => {
+      setEdges((eds) =>
+        eds.map((edge) =>
+          edge.id === edgeId
+            ? { ...edge, data: condition ? { condition } : undefined }
+            : edge
+        )
+      )
+    },
+    [setEdges]
+  )
+
+  // Get the selected edge's condition data
+  const selectedEdge = useMemo(
+    () => (selectedEdgeId ? edges.find((e) => e.id === selectedEdgeId) : null),
+    [selectedEdgeId, edges]
+  )
+
   return (
     <EditorProvider value={editorContextValue}>
       <div className="flex h-full w-full flex-col">
@@ -239,6 +266,7 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onEdgesDelete={onEdgesDelete}
+            onEdgeClick={onEdgeClick}
             onConnect={onConnect}
             deleteKeyCode={['Delete', 'Backspace']}
             fitView
@@ -256,6 +284,14 @@ function FlowchartEditorInner({ initialData }: FlowchartEditorProps) {
             onClose={() => setShowSettings(false)}
             getCharacterUsageCount={getCharacterUsageCount}
             getVariableUsageCount={getVariableUsageCount}
+          />
+        )}
+        {selectedEdge && (
+          <ConditionEditor
+            edgeId={selectedEdge.id}
+            condition={selectedEdge.data?.condition}
+            onChange={handleConditionChange}
+            onClose={() => setSelectedEdgeId(null)}
           />
         )}
       </div>
