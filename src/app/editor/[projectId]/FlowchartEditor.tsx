@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useMemo, useState } from 'react'
 import ReactFlow, {
   Background,
   BackgroundVariant,
@@ -14,11 +14,16 @@ import ReactFlow, {
   Node,
   Edge,
   NodeTypes,
+  EdgeTypes,
   MarkerType,
+  NodeMouseHandler,
+  EdgeMouseHandler,
 } from 'reactflow'
 import { nanoid } from 'nanoid'
 import 'reactflow/dist/style.css'
 import Toolbar from '@/components/editor/Toolbar'
+import Toast from '@/components/Toast'
+import { createClient } from '@/lib/supabase/client'
 import DialogueNode from '@/components/editor/nodes/DialogueNode'
 import ChoiceNode from '@/components/editor/nodes/ChoiceNode'
 import VariableNode from '@/components/editor/nodes/VariableNode'
@@ -35,9 +40,7 @@ import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, 
 
 type FlowchartEditorProps = {
   projectId: string
-  userId: string
-  userDisplayName: string
-  isOwner: boolean
+  projectName: string
   initialData: FlowchartData
   needsMigration?: boolean
 }
@@ -61,7 +64,7 @@ function toReactFlowEdges(edges: FlowchartEdge[]): Edge[] {
     target: edge.target,
     targetHandle: edge.targetHandle,
     data: edge.data,
-    type: 'smoothstep',
+    type: 'conditional',
     markerEnd: {
       type: MarkerType.ArrowClosed,
     },
@@ -209,7 +212,7 @@ function computeMigration(initialData: FlowchartData, shouldMigrate: boolean) {
 }
 
 // Inner component that uses useReactFlow hook
-function FlowchartEditorInner({ projectId, userId, userDisplayName, isOwner, initialData, needsMigration }: FlowchartEditorProps) {
+function FlowchartEditorInner({ projectId, initialData, needsMigration }: FlowchartEditorProps) {
   // Define custom node types - memoized to prevent re-renders
   const nodeTypes: NodeTypes = useMemo(
     () => ({
@@ -220,7 +223,49 @@ function FlowchartEditorInner({ projectId, userId, userDisplayName, isOwner, ini
     []
   )
 
-  const { getViewport } = useReactFlow()
+  // Define custom edge types - memoized to prevent re-renders
+  const edgeTypes: EdgeTypes = useMemo(
+    () => ({
+      conditional: ConditionalEdge,
+    }),
+    []
+  )
+
+  const { getViewport, screenToFlowPosition } = useReactFlow()
+
+  const [contextMenu, setContextMenu] = useState<ContextMenuState>(null)
+  const [conditionEditor, setConditionEditor] = useState<ConditionEditorState>(null)
+  const [isSaving, setIsSaving] = useState(false)
+  const [toast, setToast] = useState<{ message: string; type: 'success' | 'error'; action?: { label: string; onClick: () => void } } | null>(null)
+  const [importConfirmDialog, setImportConfirmDialog] = useState<{
+    pendingData: FlowchartData
+  } | null>(null)
+  const [showNavigationWarning, setShowNavigationWarning] = useState(false)
+
+  // Track the last saved data to determine dirty state
+  const lastSavedDataRef = useRef<FlowchartData>(initialData)
+
+  // Ref for hidden file input
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  // Ref for save function to enable retry without circular dependency
+  const handleSaveRef = useRef<() => void>(() => {})
+
+  // Check for saved draft on initial render (lazy initialization)
+  const [draftState, setDraftState] = useState<{
+    showPrompt: boolean
+    savedDraft: FlowchartData | null
+  }>(() => {
+    // This runs only once on initial render (client-side)
+    if (typeof window === 'undefined') {
+      return { showPrompt: false, savedDraft: null }
+    }
+    const draft = loadDraft(projectId)
+    if (draft && !flowchartDataEquals(draft, initialData)) {
+      return { showPrompt: true, savedDraft: draft }
+    }
+    return { showPrompt: false, savedDraft: null }
+  })
 
   // Compute migrated data once on first render using a lazy state initializer
   const [migratedData] = useState(() => computeMigration(initialData, !!needsMigration))
@@ -387,6 +432,78 @@ function FlowchartEditorInner({ projectId, userId, userDisplayName, isOwner, ini
     [nodes, edges]
   )
 
+  // Track debounce timer
+  const saveTimerRef = useRef<NodeJS.Timeout | null>(null)
+
+  // Debounced auto-save to LocalStorage
+  useEffect(() => {
+    // Don't save while draft prompt is showing
+    if (draftState.showPrompt) return
+
+    // Clear existing timer
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current)
+    }
+
+    // Set new timer
+    saveTimerRef.current = setTimeout(() => {
+      const currentData: FlowchartData = {
+        nodes: fromReactFlowNodes(nodes),
+        edges: fromReactFlowEdges(edges),
+      }
+      saveDraft(projectId, currentData)
+    }, AUTOSAVE_DEBOUNCE_MS)
+
+    // Cleanup on unmount
+    return () => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current)
+      }
+    }
+  }, [nodes, edges, projectId, draftState.showPrompt])
+
+  // Calculate dirty state by comparing current data with last saved data
+  const isDirty = useMemo(() => {
+    const currentData: FlowchartData = {
+      nodes: fromReactFlowNodes(nodes),
+      edges: fromReactFlowEdges(edges),
+    }
+    return !flowchartDataEquals(currentData, lastSavedDataRef.current)
+  }, [nodes, edges])
+
+  // Browser beforeunload warning when dirty
+  useEffect(() => {
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (isDirty) {
+        event.preventDefault()
+        // Modern browsers require returnValue to be set
+        event.returnValue = ''
+        return ''
+      }
+    }
+
+    window.addEventListener('beforeunload', handleBeforeUnload)
+
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload)
+    }
+  }, [isDirty])
+
+  // Handle restoring draft
+  const handleRestoreDraft = useCallback(() => {
+    if (draftState.savedDraft) {
+      setNodes(toReactFlowNodes(draftState.savedDraft.nodes))
+      setEdges(toReactFlowEdges(draftState.savedDraft.edges))
+    }
+    setDraftState({ showPrompt: false, savedDraft: null })
+  }, [draftState.savedDraft, setNodes, setEdges])
+
+  // Handle discarding draft
+  const handleDiscardDraft = useCallback(() => {
+    clearDraft(projectId)
+    setDraftState({ showPrompt: false, savedDraft: null })
+  }, [projectId])
+
   const onConnect = useCallback(
     (params: Connection) => {
       if (!params.source || !params.target) return
@@ -396,7 +513,7 @@ function FlowchartEditorInner({ projectId, userId, userDisplayName, isOwner, ini
         target: params.target,
         sourceHandle: params.sourceHandle,
         targetHandle: params.targetHandle,
-        type: 'smoothstep',
+        type: 'conditional',
         markerEnd: {
           type: MarkerType.ArrowClosed,
         },
@@ -460,100 +577,205 @@ function FlowchartEditorInner({ projectId, userId, userDisplayName, isOwner, ini
     setNodes((nodes) => [...nodes, newNode])
   }, [getViewportCenter, setNodes])
 
-  const handleSave = useCallback(() => {
-    // TODO: Implement in US-034
-  }, [])
+  const handleSave = useCallback(async () => {
+    if (isSaving) return
 
-  const performExport = useCallback(() => {
-    // TODO: Actual export logic in US-035
-    setValidationIssues(null)
-    setWarningNodeIds(new Set())
-  }, [])
+    setIsSaving(true)
+
+    try {
+      const supabase = createClient()
+
+      // Convert React Flow state to FlowchartData
+      const flowchartData: FlowchartData = {
+        nodes: fromReactFlowNodes(nodes),
+        edges: fromReactFlowEdges(edges),
+      }
+
+      const { error } = await supabase
+        .from('projects')
+        .update({
+          flowchart_data: flowchartData,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', projectId)
+
+      if (error) {
+        throw error
+      }
+
+      // Clear LocalStorage draft after successful save
+      clearDraft(projectId)
+
+      // Update last saved data ref to mark as not dirty
+      lastSavedDataRef.current = flowchartData
+
+      setToast({ message: 'Project saved successfully', type: 'success' })
+    } catch (error) {
+      console.error('Failed to save project:', error)
+      setToast({
+        message: 'Failed to save project.',
+        type: 'error',
+        action: { label: 'Retry', onClick: () => { setToast(null); handleSaveRef.current() } },
+      })
+    } finally {
+      setIsSaving(false)
+    }
+  }, [isSaving, nodes, edges, projectId])
+
+  // Keep ref updated with latest handleSave
+  handleSaveRef.current = handleSave
 
   const handleExport = useCallback(() => {
-    const issues: ValidationIssue[] = []
-    const characterIds = new Set(characters.map((c) => c.id))
-    const variableIds = new Set(variables.map((v) => v.id))
-
-    // Scan nodes for undefined references
-    nodes.forEach((node) => {
-      if (node.type === 'dialogue' && node.data?.characterId) {
-        if (!characterIds.has(node.data.characterId)) {
-          issues.push({
-            nodeId: node.id,
-            nodeType: 'dialogue',
-            contentSnippet: node.data.text
-              ? `"${node.data.text.slice(0, 40)}${node.data.text.length > 40 ? '...' : ''}"`
-              : 'Empty dialogue',
-            undefinedReference: node.data.characterId,
-            referenceType: 'character',
-          })
-        }
-      }
-      if (node.type === 'variable' && node.data?.variableId) {
-        if (!variableIds.has(node.data.variableId)) {
-          issues.push({
-            nodeId: node.id,
-            nodeType: 'variable',
-            contentSnippet: node.data.variableName
-              ? `Variable: ${node.data.variableName}`
-              : 'Variable node',
-            undefinedReference: node.data.variableId,
-            referenceType: 'variable',
-          })
-        }
-      }
-      if (node.type === 'choice' && node.data?.options) {
-        node.data.options.forEach((opt: { id: string; label: string; condition?: { variableId?: string; variableName?: string } }) => {
-          if (opt.condition?.variableId && !variableIds.has(opt.condition.variableId)) {
-            issues.push({
-              nodeId: node.id,
-              nodeType: 'choice',
-              contentSnippet: opt.label
-                ? `Option: "${opt.label.slice(0, 30)}${opt.label.length > 30 ? '...' : ''}"`
-                : 'Choice option',
-              undefinedReference: opt.condition.variableId,
-              referenceType: 'variable',
-            })
-          }
-        })
-      }
-    })
-
-    // Scan edges for undefined variable references in conditions
-    edges.forEach((edge) => {
-      if (edge.data?.condition?.variableId && !variableIds.has(edge.data.condition.variableId)) {
-        issues.push({
-          nodeId: edge.id,
-          nodeType: 'edge',
-          contentSnippet: edge.data.condition.variableName
-            ? `Condition on: ${edge.data.condition.variableName}`
-            : 'Edge condition',
-          undefinedReference: edge.data.condition.variableId,
-          referenceType: 'variable',
-        })
-      }
-    })
-
-    if (issues.length === 0) {
-      performExport()
-    } else {
-      setValidationIssues(issues)
-      setWarningNodeIds(new Set(issues.map((i) => i.nodeId)))
+    // Convert React Flow state to FlowchartData
+    const flowchartData: FlowchartData = {
+      nodes: fromReactFlowNodes(nodes),
+      edges: fromReactFlowEdges(edges),
     }
-  }, [nodes, edges, characters, variables, performExport])
 
-  const handleExportAnyway = useCallback(() => {
-    performExport()
-  }, [performExport])
+    // Create pretty-printed JSON
+    const jsonContent = JSON.stringify(flowchartData, null, 2)
 
-  const handleExportCancel = useCallback(() => {
-    setValidationIssues(null)
-    setWarningNodeIds(new Set())
+    // Create blob with JSON content
+    const blob = new Blob([jsonContent], { type: 'application/json' })
+
+    // Create download URL
+    const url = URL.createObjectURL(blob)
+
+    // Create temporary link element and trigger download
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${projectName}.vnflow`
+    document.body.appendChild(link)
+    link.click()
+
+    // Cleanup
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+  }, [nodes, edges, projectName])
+
+  const handleExportRenpy = useCallback(() => {
+    // Convert React Flow state to our flowchart types
+    const flowchartNodes = fromReactFlowNodes(nodes)
+    const flowchartEdges = fromReactFlowEdges(edges)
+
+    // Convert to Ren'Py format
+    const renpyExport = convertToRenpyFormat(flowchartNodes, flowchartEdges, projectName)
+
+    // Create pretty-printed JSON
+    const jsonContent = JSON.stringify(renpyExport, null, 2)
+
+    // Verify JSON is valid
+    try {
+      JSON.parse(jsonContent)
+    } catch {
+      setToast({ message: 'Failed to generate valid JSON', type: 'error' })
+      return
+    }
+
+    // Create blob with JSON content
+    const blob = new Blob([jsonContent], { type: 'application/json' })
+
+    // Create download URL
+    const url = URL.createObjectURL(blob)
+
+    // Create temporary link element and trigger download
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${projectName}-renpy.json`
+    document.body.appendChild(link)
+    link.click()
+
+    // Cleanup
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+
+    setToast({ message: 'Exported to Ren\'Py format successfully', type: 'success' })
+  }, [nodes, edges, projectName])
+
+  // Check if current flowchart has unsaved changes
+  const hasUnsavedChanges = useCallback(() => {
+    const currentData: FlowchartData = {
+      nodes: fromReactFlowNodes(nodes),
+      edges: fromReactFlowEdges(edges),
+    }
+    return !flowchartDataEquals(currentData, initialData)
+  }, [nodes, edges, initialData])
+
+  // Load imported data into React Flow
+  const loadImportedData = useCallback(
+    (data: FlowchartData) => {
+      setNodes(toReactFlowNodes(data.nodes))
+      setEdges(toReactFlowEdges(data.edges))
+      setToast({ message: 'Project imported successfully', type: 'success' })
+    },
+    [setNodes, setEdges]
+  )
+
+  // Handle file selection from file picker
+  const handleFileSelect = useCallback(
+    (event: React.ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0]
+      if (!file) return
+
+      // Reset file input so same file can be selected again
+      event.target.value = ''
+
+      const reader = new FileReader()
+      reader.onload = (e) => {
+        try {
+          const content = e.target?.result as string
+          const parsedData = JSON.parse(content)
+
+          // Validate the imported data
+          if (!isValidFlowchartData(parsedData)) {
+            setToast({
+              message: 'Invalid file format. File must contain nodes and edges arrays.',
+              type: 'error',
+            })
+            return
+          }
+
+          // Check if current project has unsaved changes
+          if (hasUnsavedChanges()) {
+            // Show confirmation dialog
+            setImportConfirmDialog({ pendingData: parsedData })
+          } else {
+            // Load data directly
+            loadImportedData(parsedData)
+          }
+        } catch {
+          setToast({
+            message: 'Failed to parse file. Please ensure it is valid JSON.',
+            type: 'error',
+          })
+        }
+      }
+
+      reader.onerror = () => {
+        setToast({ message: 'Failed to read file.', type: 'error' })
+      }
+
+      reader.readAsText(file)
+    },
+    [hasUnsavedChanges, loadImportedData]
+  )
+
+  // Handle import button click - opens file picker
+  const handleImport = useCallback(() => {
+    fileInputRef.current?.click()
   }, [])
 
-  const handleImport = useCallback(() => {
-    // TODO: Implement in US-036
+  // Confirm import (discard unsaved changes)
+  const handleConfirmImport = useCallback(() => {
+    if (importConfirmDialog?.pendingData) {
+      loadImportedData(importConfirmDialog.pendingData)
+    }
+    setImportConfirmDialog(null)
+  }, [importConfirmDialog, loadImportedData])
+
+  // Cancel import
+  const handleCancelImport = useCallback(() => {
+    setImportConfirmDialog(null)
   }, [])
 
   // Handle edge deletion via keyboard (Delete/Backspace)
