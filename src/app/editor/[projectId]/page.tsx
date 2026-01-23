@@ -31,10 +31,13 @@ export default async function EditorPage({ params }: PageProps) {
     notFound()
   }
 
-  const flowchartData = (project.flowchart_data || {
-    nodes: [],
-    edges: [],
-  }) as FlowchartData
+  const rawData = project.flowchart_data || {}
+  const flowchartData: FlowchartData = {
+    nodes: rawData.nodes || [],
+    edges: rawData.edges || [],
+    characters: rawData.characters || [],
+    variables: rawData.variables || [],
+  }
 
   return (
     <div className="flex h-screen flex-col">
