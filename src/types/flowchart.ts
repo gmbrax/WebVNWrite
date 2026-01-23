@@ -4,6 +4,13 @@ export type Position = {
   y: number;
 };
 
+// Condition type for conditional edges and choice options
+export type Condition = {
+  variableName: string;
+  operator: '>' | '<' | '==' | '>=' | '<=' | '!=';
+  value: number;
+};
+
 // DialogueNode type: represents character speech/dialogue
 export type DialogueNode = {
   id: string;
@@ -19,6 +26,7 @@ export type DialogueNode = {
 export type ChoiceOption = {
   id: string;
   label: string;
+  condition?: Condition;
 };
 
 // ChoiceNode type: represents branching decisions
@@ -46,13 +54,6 @@ export type VariableNode = {
 
 // Union type for all node types
 export type FlowchartNode = DialogueNode | ChoiceNode | VariableNode;
-
-// Condition type for conditional edges
-export type Condition = {
-  variableName: string;
-  operator: '>' | '<' | '==' | '>=' | '<=' | '!=';
-  value: number;
-};
 
 // FlowchartEdge type: represents connections between nodes
 export type FlowchartEdge = {
