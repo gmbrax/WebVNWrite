@@ -605,6 +605,8 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
           ...prev,
           { id: nanoid(), displayName: user.displayName, type: 'join', color: getUserColor(user.userId) },
         ])
+        // Send full CRDT state so the joining client gets caught up
+        crdtManager.broadcastFullState()
       },
       onPresenceLeave: (user) => {
         setCollaborationNotifications((prev) => [
