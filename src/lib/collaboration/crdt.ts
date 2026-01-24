@@ -2,7 +2,7 @@ import * as Y from 'yjs'
 import type { RealtimeChannel } from '@supabase/supabase-js'
 import type { FlowchartNode, FlowchartEdge } from '@/types/flowchart'
 
-const PERSIST_DEBOUNCE_MS = 2000
+const PERSIST_DEBOUNCE_MS = 30_000 // 30s - DB persist is for crash recovery only; CRDT handles real-time sync
 const BROADCAST_EVENT = 'yjs-update'
 
 export type CRDTCallbacks = {

@@ -46,8 +46,8 @@ import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, 
 // LocalStorage key prefix for draft saves
 const DRAFT_KEY_PREFIX = 'vnwrite-draft-'
 
-// Debounce delay in ms
-const AUTOSAVE_DEBOUNCE_MS = 1000
+// Debounce delay for LocalStorage draft saves
+const AUTOSAVE_DEBOUNCE_MS = 5000
 
 type ContextMenuState = {
   x: number
