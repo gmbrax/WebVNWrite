@@ -2,10 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
+import RevertConfirmDialog from './RevertConfirmDialog'
 
 const PAGE_SIZE = 20
 
-type AuditEntry = {
+export type AuditEntry = {
   id: string
   project_id: string
   user_id: string
@@ -21,6 +22,7 @@ type ActivityHistorySidebarProps = {
   projectId: string
   onClose: () => void
   onSelectEntity: (entityId: string, actionType: string) => void
+  onRevert: (entry: AuditEntry) => void
 }
 
 const ACTION_LABELS: Record<string, string> = {
@@ -132,12 +134,14 @@ export default function ActivityHistorySidebar({
   projectId,
   onClose,
   onSelectEntity,
+  onRevert,
 }: ActivityHistorySidebarProps) {
   const [entries, setEntries] = useState<AuditEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
   const [hasMore, setHasMore] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [revertEntry, setRevertEntry] = useState<AuditEntry | null>(null)
   const mountedRef = useRef(true)
 
   const fetchEntriesRaw = useCallback(async (offset: number): Promise<{ entries: AuditEntry[]; hasMore: boolean; error?: string }> => {
@@ -267,13 +271,11 @@ export default function ActivityHistorySidebar({
                 const userColor = getUserColor(entry.user_id)
                 const isDeleted = entry.action_type.endsWith('_delete')
                 return (
-                  <button
+                  <div
                     key={entry.id}
-                    onClick={() => !isDeleted && onSelectEntity(entry.entity_id, entry.action_type)}
-                    disabled={isDeleted}
-                    className={`w-full px-4 py-2.5 text-left transition-colors ${
+                    className={`group w-full px-4 py-2.5 text-left transition-colors ${
                       isDeleted
-                        ? 'cursor-default opacity-60'
+                        ? 'opacity-60'
                         : 'hover:bg-zinc-50 dark:hover:bg-zinc-700/50'
                     }`}
                   >
@@ -288,21 +290,37 @@ export default function ActivityHistorySidebar({
                           <span className={`text-xs font-bold ${ACTION_COLORS[entry.action_type] || 'text-zinc-500'}`}>
                             {ACTION_ICONS[entry.action_type] || '?'}
                           </span>
-                          <span className="truncate text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                          <button
+                            onClick={() => !isDeleted && onSelectEntity(entry.entity_id, entry.action_type)}
+                            disabled={isDeleted}
+                            className={`truncate text-xs font-medium text-zinc-800 dark:text-zinc-200 ${!isDeleted ? 'hover:underline' : ''}`}
+                          >
                             {ACTION_LABELS[entry.action_type] || entry.action_type}
-                          </span>
+                          </button>
                         </div>
                         <div className="mt-0.5 truncate text-xs text-zinc-500 dark:text-zinc-400">
                           {getEntityDescription(entry)}
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-zinc-400 dark:text-zinc-500">
-                          <span>{entry.user_display_name}</span>
-                          <span>·</span>
-                          <span>{formatTime(entry.created_at)}</span>
+                        <div className="mt-0.5 flex items-center justify-between">
+                          <div className="flex items-center gap-1.5 text-[10px] text-zinc-400 dark:text-zinc-500">
+                            <span>{entry.user_display_name}</span>
+                            <span>·</span>
+                            <span>{formatTime(entry.created_at)}</span>
+                          </div>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setRevertEntry(entry)
+                            }}
+                            className="hidden rounded px-1.5 py-0.5 text-[10px] font-medium text-amber-600 hover:bg-amber-50 group-hover:inline-block dark:text-amber-400 dark:hover:bg-amber-900/30"
+                            title="Revert this change"
+                          >
+                            Revert
+                          </button>
                         </div>
                       </div>
                     </div>
-                  </button>
+                  </div>
                 )
               })}
             </div>
@@ -321,6 +339,19 @@ export default function ActivityHistorySidebar({
           </div>
         )}
       </div>
+      {revertEntry && (
+        <RevertConfirmDialog
+          actionType={revertEntry.action_type}
+          entityDescription={getEntityDescription(revertEntry)}
+          previousState={revertEntry.previous_state}
+          newState={revertEntry.new_state}
+          onConfirm={() => {
+            onRevert(revertEntry)
+            setRevertEntry(null)
+          }}
+          onCancel={() => setRevertEntry(null)}
+        />
+      )}
     </div>
   )
 }

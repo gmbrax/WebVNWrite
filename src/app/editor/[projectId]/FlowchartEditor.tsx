@@ -39,7 +39,7 @@ import RemoteCursors from '@/components/editor/RemoteCursors'
 import { CRDTManager } from '@/lib/collaboration/crdt'
 import { AuditTrailRecorder } from '@/lib/collaboration/auditTrail'
 import ShareModal from '@/components/editor/ShareModal'
-import ActivityHistorySidebar from '@/components/editor/ActivityHistorySidebar'
+import ActivityHistorySidebar, { type AuditEntry } from '@/components/editor/ActivityHistorySidebar'
 import CollaborationToast, { type CollaborationNotification } from '@/components/editor/CollaborationToast'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
 
@@ -316,6 +316,19 @@ function getUserColor(userId: string): string {
   return RANDOM_COLORS[Math.abs(hash) % RANDOM_COLORS.length]
 }
 
+// Determine the action type for a revert audit entry
+function getRevertActionType(originalActionType: string): string {
+  switch (originalActionType) {
+    case 'node_add': return 'node_delete' // reverting an add = deleting
+    case 'node_delete': return 'node_add' // reverting a delete = adding back
+    case 'node_update': return 'node_update' // reverting an update = updating back
+    case 'edge_add': return 'edge_delete'
+    case 'edge_delete': return 'edge_add'
+    case 'edge_update': return 'edge_update'
+    default: return originalActionType
+  }
+}
+
 // Compute auto-migration of existing free-text values to character/variable definitions
 function computeMigration(initialData: FlowchartData, shouldMigrate: boolean) {
   if (!shouldMigrate) {
@@ -533,6 +546,7 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   const [nodeLocks, setNodeLocks] = useState<Map<string, NodeLockInfo>>(new Map())
   const localLockRef = useRef<string | null>(null) // node ID currently locked by this user
   const lockExpiryTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const isRevertingRef = useRef(false) // guards against double audit recording during revert
 
   // Initialize CRDT manager and connect to Supabase Realtime channel on mount
   useEffect(() => {
@@ -666,13 +680,17 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   useEffect(() => {
     if (isRemoteUpdateRef.current) return
     crdtRef.current?.updateNodes(nodesForCRDT)
-    auditRef.current?.recordNodeChanges(nodesForCRDT)
+    if (!isRevertingRef.current) {
+      auditRef.current?.recordNodeChanges(nodesForCRDT)
+    }
   }, [nodesForCRDT])
 
   useEffect(() => {
     if (isRemoteUpdateRef.current) return
     crdtRef.current?.updateEdges(edgesForCRDT)
-    auditRef.current?.recordEdgeChanges(edgesForCRDT)
+    if (!isRevertingRef.current) {
+      auditRef.current?.recordEdgeChanges(edgesForCRDT)
+    }
   }, [edgesForCRDT])
 
   // Broadcast cursor position on mouse move (throttled to 50ms)
@@ -765,6 +783,105 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
       )
     }
   }, [setNodes, setEdges])
+
+  const handleRevertEntry = useCallback((entry: AuditEntry) => {
+    const { action_type, entity_id, previous_state, new_state } = entry
+
+    // Guard against double audit recording - we write our own audit entry for the revert
+    isRevertingRef.current = true
+    // Reset after React has processed the state updates
+    setTimeout(() => { isRevertingRef.current = false }, 0)
+
+    if (action_type === 'node_add') {
+      // Revert an addition = delete the node
+      setNodes((nds) => nds.filter((n) => n.id !== entity_id))
+      // Also remove any edges connected to this node
+      setEdges((eds) => eds.filter((e) => e.source !== entity_id && e.target !== entity_id))
+    } else if (action_type === 'node_update') {
+      // Revert an update = restore previous state
+      if (previous_state) {
+        const prevNode = previous_state as unknown as FlowchartNode
+        setNodes((nds) =>
+          nds.map((n) =>
+            n.id === entity_id
+              ? { ...n, position: prevNode.position, data: prevNode.data }
+              : n
+          )
+        )
+      }
+    } else if (action_type === 'node_delete') {
+      // Revert a deletion = re-create the node from previous_state
+      if (previous_state) {
+        const prevNode = previous_state as unknown as FlowchartNode
+        const newReactFlowNode: Node = {
+          id: prevNode.id,
+          type: prevNode.type,
+          position: prevNode.position,
+          data: prevNode.data,
+        }
+        setNodes((nds) => [...nds, newReactFlowNode])
+      }
+    } else if (action_type === 'edge_add') {
+      // Revert an edge addition = delete the edge
+      setEdges((eds) => eds.filter((e) => e.id !== entity_id))
+    } else if (action_type === 'edge_update') {
+      // Revert an edge update = restore previous state
+      if (previous_state) {
+        const prevEdge = previous_state as unknown as FlowchartEdge
+        setEdges((eds) =>
+          eds.map((e) =>
+            e.id === entity_id
+              ? {
+                  ...e,
+                  source: prevEdge.source,
+                  sourceHandle: prevEdge.sourceHandle,
+                  target: prevEdge.target,
+                  targetHandle: prevEdge.targetHandle,
+                  data: prevEdge.data,
+                }
+              : e
+          )
+        )
+      }
+    } else if (action_type === 'edge_delete') {
+      // Revert an edge deletion = re-create the edge from previous_state
+      if (previous_state) {
+        const prevEdge = previous_state as unknown as FlowchartEdge
+        const newReactFlowEdge: Edge = {
+          id: prevEdge.id,
+          source: prevEdge.source,
+          sourceHandle: prevEdge.sourceHandle,
+          target: prevEdge.target,
+          targetHandle: prevEdge.targetHandle,
+          data: prevEdge.data,
+          type: 'conditional',
+          markerEnd: { type: MarkerType.ArrowClosed },
+        }
+        setEdges((eds) => [...eds, newReactFlowEdge])
+      }
+    }
+
+    // Record the revert as a new audit trail entry (fire-and-forget)
+    const supabase = createClient()
+    const revertActionType = getRevertActionType(action_type)
+    supabase
+      .from('audit_trail')
+      .insert({
+        project_id: projectId,
+        user_id: userId,
+        action_type: revertActionType,
+        entity_id,
+        previous_state: new_state, // "previous" for the revert is the current state (which was new_state)
+        new_state: previous_state, // "new" for the revert is what we're restoring to
+      })
+      .then(({ error }) => {
+        if (error) {
+          console.error('[Revert] Failed to write revert audit entry:', error)
+        }
+      })
+
+    setToast({ message: 'Change reverted successfully', type: 'success' })
+  }, [setNodes, setEdges, projectId, userId])
 
   const handleNodeFocus = useCallback((nodeId: string) => {
     // Broadcast lock for this node
@@ -1426,6 +1543,7 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
               projectId={projectId}
               onClose={() => setShowHistory(false)}
               onSelectEntity={handleHistorySelectEntity}
+              onRevert={handleRevertEntry}
             />
           )}
         </div>
