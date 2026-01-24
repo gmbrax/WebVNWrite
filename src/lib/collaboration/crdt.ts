@@ -173,6 +173,17 @@ export class CRDTManager {
     this.callbacks.onEdgesChange(this.getEdges())
   }
 
+  /** Broadcast the full document state to sync all connected clients */
+  broadcastFullState(): void {
+    if (!this.channel || this.isDestroyed) return
+    const fullState = Y.encodeStateAsUpdate(this.doc)
+    this.channel.send({
+      type: 'broadcast',
+      event: BROADCAST_EVENT,
+      payload: { update: Array.from(fullState) },
+    })
+  }
+
   private broadcastUpdate(update: Uint8Array): void {
     if (!this.channel || this.isDestroyed) return
     this.channel.send({
