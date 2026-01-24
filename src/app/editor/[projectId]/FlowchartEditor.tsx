@@ -37,6 +37,7 @@ import { RealtimeConnection, type ConnectionState, type PresenceUser, type Remot
 import RemoteCursors from '@/components/editor/RemoteCursors'
 import { CRDTManager } from '@/lib/collaboration/crdt'
 import ShareModal from '@/components/editor/ShareModal'
+import CollaborationToast, { type CollaborationNotification } from '@/components/editor/CollaborationToast'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
 
 // LocalStorage key prefix for draft saves
@@ -303,6 +304,15 @@ function randomHexColor(): string {
   return RANDOM_COLORS[Math.floor(Math.random() * RANDOM_COLORS.length)]
 }
 
+// Generate a consistent color from a user ID hash (same logic as PresenceAvatars)
+function getUserColor(userId: string): string {
+  let hash = 0
+  for (let i = 0; i < userId.length; i++) {
+    hash = ((hash << 5) - hash + userId.charCodeAt(i)) | 0
+  }
+  return RANDOM_COLORS[Math.abs(hash) % RANDOM_COLORS.length]
+}
+
 // Compute auto-migration of existing free-text values to character/variable definitions
 function computeMigration(initialData: FlowchartData, shouldMigrate: boolean) {
   if (!shouldMigrate) {
@@ -514,6 +524,7 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   const crdtRef = useRef<CRDTManager | null>(null)
   const isRemoteUpdateRef = useRef(false)
   const cursorThrottleRef = useRef<number>(0)
+  const [collaborationNotifications, setCollaborationNotifications] = useState<CollaborationNotification[]>([])
 
   // Initialize CRDT manager and connect to Supabase Realtime channel on mount
   useEffect(() => {
@@ -556,6 +567,18 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
     const connection = new RealtimeConnection(projectId, userId, userDisplayName, {
       onConnectionStateChange: setConnectionState,
       onPresenceSync: setPresenceUsers,
+      onPresenceJoin: (user) => {
+        setCollaborationNotifications((prev) => [
+          ...prev,
+          { id: nanoid(), displayName: user.displayName, type: 'join', color: getUserColor(user.userId) },
+        ])
+      },
+      onPresenceLeave: (user) => {
+        setCollaborationNotifications((prev) => [
+          ...prev,
+          { id: nanoid(), displayName: user.displayName, type: 'leave', color: getUserColor(user.userId) },
+        ])
+      },
       onCursorUpdate: (cursor) => {
         setRemoteCursors((prev) => {
           const existing = prev.findIndex((c) => c.userId === cursor.userId)
@@ -643,6 +666,10 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
       )
     )
   }, [presenceUsers])
+
+  const handleDismissNotification = useCallback((id: string) => {
+    setCollaborationNotifications((prev) => prev.filter((n) => n.id !== id))
+  }, [])
 
   const handleAddCharacter = useCallback(
     (name: string, color: string): string => {
@@ -1332,6 +1359,17 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
             type="success"
             onClose={() => setToastMessage(null)}
           />
+        )}
+        {collaborationNotifications.length > 0 && (
+          <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2">
+            {collaborationNotifications.map((notification) => (
+              <CollaborationToast
+                key={notification.id}
+                notification={notification}
+                onDismiss={handleDismissNotification}
+              />
+            ))}
+          </div>
         )}
       </div>
     </EditorProvider>
