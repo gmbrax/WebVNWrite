@@ -57,25 +57,23 @@ export class CRDTManager {
     }, 'init')
   }
 
-  /** Connect to a Supabase Realtime channel for syncing updates */
+  /** Connect to a Supabase Realtime channel for outbound broadcasts */
   connectChannel(channel: RealtimeChannel): void {
     this.channel = channel
+  }
 
-    // Listen for broadcast updates from other clients
-    channel.on('broadcast', { event: BROADCAST_EVENT }, (payload) => {
-      if (this.isDestroyed) return
-      const data = payload.payload as { update?: number[] } | undefined
-      if (data?.update) {
-        const update = new Uint8Array(data.update)
-        this.isApplyingRemote = true
-        Y.applyUpdate(this.doc, update, 'remote')
-        this.isApplyingRemote = false
-        // Notify React state of remote changes
-        this.notifyNodesChange()
-        this.notifyEdgesChange()
-        this.schedulePersist()
-      }
-    })
+  /** Apply a remote CRDT update received via broadcast */
+  applyRemoteUpdate(updateData: number[]): void {
+    if (this.isDestroyed) return
+    const update = new Uint8Array(updateData)
+    this.isApplyingRemote = true
+    Y.applyUpdate(this.doc, update, 'remote')
+    this.isApplyingRemote = false
+    // Notify React state of remote changes
+    this.notifyNodesChange()
+    this.notifyEdgesChange()
+    // Note: we do NOT schedulePersist here. Only the originating client
+    // persists its own changes to avoid write races and stale data overwrites.
   }
 
   /** Apply local node changes to the Yjs document */

@@ -35,6 +35,7 @@ type RealtimeCallbacks = {
   onChannelSubscribed?: (channel: RealtimeChannel) => void
   onCursorUpdate?: (cursor: RemoteCursor) => void
   onNodeLockUpdate?: (lock: NodeLock | null, userId: string) => void
+  onCRDTUpdate?: (update: number[]) => void
 }
 
 const HEARTBEAT_INTERVAL_MS = 30_000
@@ -129,6 +130,11 @@ export class RealtimeConnection {
         } else {
           // null nodeId means unlock
           this.callbacks.onNodeLockUpdate?.(null, payload.userId)
+        }
+      })
+      .on('broadcast', { event: 'yjs-update' }, ({ payload }) => {
+        if (payload?.update) {
+          this.callbacks.onCRDTUpdate?.(payload.update)
         }
       })
       .subscribe(async (status) => {
