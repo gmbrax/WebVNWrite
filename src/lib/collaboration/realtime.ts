@@ -36,6 +36,7 @@ type RealtimeCallbacks = {
   onCursorUpdate?: (cursor: RemoteCursor) => void
   onNodeLockUpdate?: (lock: NodeLock | null, userId: string) => void
   onCRDTUpdate?: (update: number[]) => void
+  onStateRefresh?: () => void
 }
 
 const HEARTBEAT_INTERVAL_MS = 30_000
@@ -137,6 +138,9 @@ export class RealtimeConnection {
           this.callbacks.onCRDTUpdate?.(payload.update)
         }
       })
+      .on('broadcast', { event: 'state-refresh' }, () => {
+        this.callbacks.onStateRefresh?.()
+      })
       .subscribe(async (status) => {
         if (this.isDestroyed) return
 
@@ -192,6 +196,15 @@ export class RealtimeConnection {
         x: position.x,
         y: position.y,
       },
+    })
+  }
+
+  broadcastStateRefresh(): void {
+    if (!this.channel) return
+    this.channel.send({
+      type: 'broadcast',
+      event: 'state-refresh',
+      payload: {},
     })
   }
 

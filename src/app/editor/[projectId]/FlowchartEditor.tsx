@@ -577,6 +577,8 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
               },
             })
             .eq('id', projectId)
+          // Notify other clients to refresh after successful auto-persist
+          realtimeRef.current?.broadcastStateRefresh()
         } catch {
           // Persistence failure is non-critical; will retry on next change
         }
@@ -636,6 +638,26 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
       },
       onCRDTUpdate: (update: number[]) => {
         crdtManager.applyRemoteUpdate(update)
+      },
+      onStateRefresh: async () => {
+        try {
+          const sb = createClient()
+          const { data } = await sb
+            .from('projects')
+            .select('flowchart_data')
+            .eq('id', projectId)
+            .single()
+          if (data?.flowchart_data) {
+            const fd = data.flowchart_data as FlowchartData
+            setNodes(toReactFlowNodes(fd.nodes))
+            setEdges(toReactFlowEdges(fd.edges))
+            setCharacters(fd.characters)
+            setVariables(fd.variables)
+            crdtManager.refreshFromData(fd.nodes, fd.edges)
+          }
+        } catch {
+          // Non-critical: user can still manually refresh
+        }
       },
       onChannelSubscribed: (channel) => {
         crdtManager.connectChannel(channel)
@@ -1143,8 +1165,8 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
       // Update last saved data ref to mark as not dirty
       lastSavedDataRef.current = flowchartData
 
-      // Broadcast full CRDT state so other connected clients sync up
-      crdtRef.current?.broadcastFullState()
+      // Notify other connected clients to refresh from the database
+      realtimeRef.current?.broadcastStateRefresh()
 
       setToast({ message: 'Project saved successfully', type: 'success' })
     } catch (error) {
