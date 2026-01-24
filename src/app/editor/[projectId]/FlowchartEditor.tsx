@@ -37,6 +37,7 @@ import { RealtimeConnection, type ConnectionState, type PresenceUser, type Remot
 import type { NodeLockInfo } from '@/components/editor/EditorContext'
 import RemoteCursors from '@/components/editor/RemoteCursors'
 import { CRDTManager } from '@/lib/collaboration/crdt'
+import { AuditTrailRecorder } from '@/lib/collaboration/auditTrail'
 import ShareModal from '@/components/editor/ShareModal'
 import CollaborationToast, { type CollaborationNotification } from '@/components/editor/CollaborationToast'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
@@ -523,6 +524,7 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   const [remoteCursors, setRemoteCursors] = useState<RemoteCursor[]>([])
   const realtimeRef = useRef<RealtimeConnection | null>(null)
   const crdtRef = useRef<CRDTManager | null>(null)
+  const auditRef = useRef<AuditTrailRecorder | null>(null)
   const isRemoteUpdateRef = useRef(false)
   const cursorThrottleRef = useRef<number>(0)
   const [collaborationNotifications, setCollaborationNotifications] = useState<CollaborationNotification[]>([])
@@ -567,6 +569,11 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
     // Initialize CRDT document from initial data
     crdtManager.initializeFromData(migratedData.nodes, migratedData.edges)
     crdtRef.current = crdtManager
+
+    // Initialize audit trail recorder
+    const auditRecorder = new AuditTrailRecorder(projectId, userId)
+    auditRecorder.initialize(migratedData.nodes, migratedData.edges)
+    auditRef.current = auditRecorder
 
     const connection = new RealtimeConnection(projectId, userId, userDisplayName, {
       onConnectionStateChange: setConnectionState,
@@ -627,6 +634,8 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
       realtimeRef.current = null
       crdtManager.destroy()
       crdtRef.current = null
+      auditRecorder.destroy()
+      auditRef.current = null
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, userId, userDisplayName])
@@ -655,11 +664,13 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   useEffect(() => {
     if (isRemoteUpdateRef.current) return
     crdtRef.current?.updateNodes(nodesForCRDT)
+    auditRef.current?.recordNodeChanges(nodesForCRDT)
   }, [nodesForCRDT])
 
   useEffect(() => {
     if (isRemoteUpdateRef.current) return
     crdtRef.current?.updateEdges(edgesForCRDT)
+    auditRef.current?.recordEdgeChanges(edgesForCRDT)
   }, [edgesForCRDT])
 
   // Broadcast cursor position on mouse move (throttled to 50ms)
