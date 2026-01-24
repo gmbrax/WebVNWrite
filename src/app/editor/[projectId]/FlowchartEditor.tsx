@@ -39,6 +39,7 @@ import RemoteCursors from '@/components/editor/RemoteCursors'
 import { CRDTManager } from '@/lib/collaboration/crdt'
 import { AuditTrailRecorder } from '@/lib/collaboration/auditTrail'
 import ShareModal from '@/components/editor/ShareModal'
+import ActivityHistorySidebar from '@/components/editor/ActivityHistorySidebar'
 import CollaborationToast, { type CollaborationNotification } from '@/components/editor/CollaborationToast'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
 
@@ -515,6 +516,7 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   const [variables, setVariables] = useState<Variable[]>(migratedData.variables)
   const [showSettings, setShowSettings] = useState(false)
   const [showShare, setShowShare] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(migratedData.toastMessage)
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[] | null>(null)
@@ -743,6 +745,26 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   const handleDismissNotification = useCallback((id: string) => {
     setCollaborationNotifications((prev) => prev.filter((n) => n.id !== id))
   }, [])
+
+  const handleHistorySelectEntity = useCallback((entityId: string, actionType: string) => {
+    if (actionType.startsWith('node_')) {
+      // Select the node on the canvas
+      setNodes((nds) =>
+        nds.map((n) => ({ ...n, selected: n.id === entityId }))
+      )
+      setEdges((eds) =>
+        eds.map((e) => ({ ...e, selected: false }))
+      )
+    } else if (actionType.startsWith('edge_')) {
+      // Select the edge on the canvas
+      setEdges((eds) =>
+        eds.map((e) => ({ ...e, selected: e.id === entityId }))
+      )
+      setNodes((nds) =>
+        nds.map((n) => ({ ...n, selected: false }))
+      )
+    }
+  }, [setNodes, setEdges])
 
   const handleNodeFocus = useCallback((nodeId: string) => {
     // Broadcast lock for this node
@@ -1373,6 +1395,7 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
           onImport={handleImport}
           onProjectSettings={() => setShowSettings(true)}
           onShare={() => setShowShare(true)}
+          onHistory={() => setShowHistory((v) => !v)}
           connectionState={connectionState}
           presenceUsers={presenceUsers}
         />
@@ -1398,6 +1421,13 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
             <Controls position="bottom-right" />
           </ReactFlow>
           <RemoteCursors cursors={remoteCursors} />
+          {showHistory && (
+            <ActivityHistorySidebar
+              projectId={projectId}
+              onClose={() => setShowHistory(false)}
+              onSelectEntity={handleHistorySelectEntity}
+            />
+          )}
         </div>
         {contextMenu && (
           <ContextMenu
