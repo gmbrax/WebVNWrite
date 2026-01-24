@@ -33,7 +33,8 @@ import ProjectSettingsModal from '@/components/editor/ProjectSettingsModal'
 import ConditionEditor from '@/components/editor/ConditionEditor'
 import ExportValidationModal, { type ValidationIssue } from '@/components/editor/ExportValidationModal'
 import { EditorProvider } from '@/components/editor/EditorContext'
-import { RealtimeConnection, type ConnectionState, type PresenceUser } from '@/lib/collaboration/realtime'
+import { RealtimeConnection, type ConnectionState, type PresenceUser, type RemoteCursor } from '@/lib/collaboration/realtime'
+import RemoteCursors from '@/components/editor/RemoteCursors'
 import { CRDTManager } from '@/lib/collaboration/crdt'
 import ShareModal from '@/components/editor/ShareModal'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
@@ -508,9 +509,11 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   const [warningNodeIds, setWarningNodeIds] = useState<Set<string>>(new Set())
   const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected')
   const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([])
+  const [remoteCursors, setRemoteCursors] = useState<RemoteCursor[]>([])
   const realtimeRef = useRef<RealtimeConnection | null>(null)
   const crdtRef = useRef<CRDTManager | null>(null)
   const isRemoteUpdateRef = useRef(false)
+  const cursorThrottleRef = useRef<number>(0)
 
   // Initialize CRDT manager and connect to Supabase Realtime channel on mount
   useEffect(() => {
@@ -553,6 +556,17 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
     const connection = new RealtimeConnection(projectId, userId, userDisplayName, {
       onConnectionStateChange: setConnectionState,
       onPresenceSync: setPresenceUsers,
+      onCursorUpdate: (cursor) => {
+        setRemoteCursors((prev) => {
+          const existing = prev.findIndex((c) => c.userId === cursor.userId)
+          if (existing >= 0) {
+            const updated = [...prev]
+            updated[existing] = cursor
+            return updated
+          }
+          return [...prev, cursor]
+        })
+      },
       onChannelSubscribed: (channel) => {
         crdtManager.connectChannel(channel)
       },
@@ -599,6 +613,36 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
     if (isRemoteUpdateRef.current) return
     crdtRef.current?.updateEdges(edgesForCRDT)
   }, [edgesForCRDT])
+
+  // Broadcast cursor position on mouse move (throttled to 50ms)
+  const handleMouseMove = useCallback(
+    (event: React.MouseEvent) => {
+      const now = Date.now()
+      if (now - cursorThrottleRef.current < 50) return
+      cursorThrottleRef.current = now
+
+      const connection = realtimeRef.current
+      if (!connection) return
+
+      // Convert screen position to flow coordinates
+      const bounds = event.currentTarget.getBoundingClientRect()
+      const screenX = event.clientX - bounds.left
+      const screenY = event.clientY - bounds.top
+      const flowPosition = screenToFlowPosition({ x: screenX, y: screenY })
+
+      connection.broadcastCursor(flowPosition)
+    },
+    [screenToFlowPosition]
+  )
+
+  // Remove cursors for users who leave
+  useEffect(() => {
+    setRemoteCursors((prev) =>
+      prev.filter((cursor) =>
+        presenceUsers.some((u) => u.userId === cursor.userId)
+      )
+    )
+  }, [presenceUsers])
 
   const handleAddCharacter = useCallback(
     (name: string, color: string): string => {
@@ -1210,7 +1254,7 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
           connectionState={connectionState}
           presenceUsers={presenceUsers}
         />
-        <div className="flex-1">
+        <div className="relative flex-1" onMouseMove={handleMouseMove}>
           <ReactFlow
             nodes={styledNodes}
             edges={edges}
@@ -1231,6 +1275,7 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
             <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
             <Controls position="bottom-right" />
           </ReactFlow>
+          <RemoteCursors cursors={remoteCursors} />
         </div>
         {contextMenu && (
           <ContextMenu
