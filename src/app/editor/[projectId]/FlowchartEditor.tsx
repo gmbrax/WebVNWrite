@@ -33,7 +33,8 @@ import ProjectSettingsModal from '@/components/editor/ProjectSettingsModal'
 import ConditionEditor from '@/components/editor/ConditionEditor'
 import ExportValidationModal, { type ValidationIssue } from '@/components/editor/ExportValidationModal'
 import { EditorProvider } from '@/components/editor/EditorContext'
-import { RealtimeConnection, type ConnectionState, type PresenceUser, type RemoteCursor } from '@/lib/collaboration/realtime'
+import { RealtimeConnection, type ConnectionState, type PresenceUser, type RemoteCursor, type NodeLock } from '@/lib/collaboration/realtime'
+import type { NodeLockInfo } from '@/components/editor/EditorContext'
 import RemoteCursors from '@/components/editor/RemoteCursors'
 import { CRDTManager } from '@/lib/collaboration/crdt'
 import ShareModal from '@/components/editor/ShareModal'
@@ -525,6 +526,9 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   const isRemoteUpdateRef = useRef(false)
   const cursorThrottleRef = useRef<number>(0)
   const [collaborationNotifications, setCollaborationNotifications] = useState<CollaborationNotification[]>([])
+  const [nodeLocks, setNodeLocks] = useState<Map<string, NodeLockInfo>>(new Map())
+  const localLockRef = useRef<string | null>(null) // node ID currently locked by this user
+  const lockExpiryTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   // Initialize CRDT manager and connect to Supabase Realtime channel on mount
   useEffect(() => {
@@ -590,6 +594,22 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
           return [...prev, cursor]
         })
       },
+      onNodeLockUpdate: (lock: NodeLock | null, lockUserId: string) => {
+        setNodeLocks((prev) => {
+          const next = new Map(prev)
+          if (lock) {
+            next.set(lock.nodeId, { ...lock, color: getUserColor(lock.userId) })
+          } else {
+            // Remove any lock held by this user
+            for (const [nodeId, info] of next) {
+              if (info.userId === lockUserId) {
+                next.delete(nodeId)
+              }
+            }
+          }
+          return next
+        })
+      },
       onChannelSubscribed: (channel) => {
         crdtManager.connectChannel(channel)
       },
@@ -598,6 +618,11 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
     connection.connect()
 
     return () => {
+      // Release any held lock before disconnecting
+      if (localLockRef.current) {
+        connection.broadcastNodeLock(null)
+        localLockRef.current = null
+      }
       connection.disconnect()
       realtimeRef.current = null
       crdtManager.destroy()
@@ -658,17 +683,68 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
     [screenToFlowPosition]
   )
 
-  // Remove cursors for users who leave
+  // Remove cursors and locks for users who leave
   useEffect(() => {
     setRemoteCursors((prev) =>
       prev.filter((cursor) =>
         presenceUsers.some((u) => u.userId === cursor.userId)
       )
     )
+    setNodeLocks((prev) => {
+      const next = new Map(prev)
+      let changed = false
+      for (const [nodeId, info] of next) {
+        if (!presenceUsers.some((u) => u.userId === info.userId)) {
+          next.delete(nodeId)
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
   }, [presenceUsers])
+
+  // Lock auto-expiry: expire locks after 60 seconds of inactivity
+  useEffect(() => {
+    const LOCK_EXPIRY_MS = 60_000
+    lockExpiryTimerRef.current = setInterval(() => {
+      const now = Date.now()
+      setNodeLocks((prev) => {
+        const next = new Map(prev)
+        let changed = false
+        for (const [nodeId, info] of next) {
+          if (now - info.lockedAt > LOCK_EXPIRY_MS) {
+            next.delete(nodeId)
+            changed = true
+          }
+        }
+        return changed ? next : prev
+      })
+    }, 5000) // Check every 5 seconds
+
+    return () => {
+      if (lockExpiryTimerRef.current) {
+        clearInterval(lockExpiryTimerRef.current)
+        lockExpiryTimerRef.current = null
+      }
+    }
+  }, [])
 
   const handleDismissNotification = useCallback((id: string) => {
     setCollaborationNotifications((prev) => prev.filter((n) => n.id !== id))
+  }, [])
+
+  const handleNodeFocus = useCallback((nodeId: string) => {
+    // Broadcast lock for this node
+    localLockRef.current = nodeId
+    realtimeRef.current?.broadcastNodeLock(nodeId)
+  }, [])
+
+  const handleNodeBlur = useCallback(() => {
+    // Release lock
+    if (localLockRef.current) {
+      localLockRef.current = null
+      realtimeRef.current?.broadcastNodeLock(null)
+    }
   }, [])
 
   const handleAddCharacter = useCallback(
@@ -692,8 +768,16 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   )
 
   const editorContextValue = useMemo(
-    () => ({ characters, onAddCharacter: handleAddCharacter, variables, onAddVariable: handleAddVariableDefinition }),
-    [characters, handleAddCharacter, variables, handleAddVariableDefinition]
+    () => ({
+      characters,
+      onAddCharacter: handleAddCharacter,
+      variables,
+      onAddVariable: handleAddVariableDefinition,
+      nodeLocks,
+      onNodeFocus: handleNodeFocus,
+      onNodeBlur: handleNodeBlur,
+    }),
+    [characters, handleAddCharacter, variables, handleAddVariableDefinition, nodeLocks, handleNodeFocus, handleNodeBlur]
   )
 
   const getCharacterUsageCount = useCallback(
