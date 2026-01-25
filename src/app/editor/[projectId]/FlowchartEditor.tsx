@@ -1,7 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useRouter } from 'next/navigation'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactFlow, {
   Background,
   BackgroundVariant,
@@ -30,14 +29,25 @@ import ChoiceNode from '@/components/editor/nodes/ChoiceNode'
 import VariableNode from '@/components/editor/nodes/VariableNode'
 import ConditionalEdge from '@/components/editor/edges/ConditionalEdge'
 import ContextMenu, { ContextMenuType } from '@/components/editor/ContextMenu'
+import ProjectSettingsModal from '@/components/editor/ProjectSettingsModal'
 import ConditionEditor from '@/components/editor/ConditionEditor'
-import type { FlowchartData, FlowchartNode, FlowchartEdge, Condition } from '@/types/flowchart'
+import ExportValidationModal, { type ValidationIssue } from '@/components/editor/ExportValidationModal'
+import { EditorProvider } from '@/components/editor/EditorContext'
+import { RealtimeConnection, type ConnectionState, type PresenceUser, type RemoteCursor, type NodeLock } from '@/lib/collaboration/realtime'
+import type { NodeLockInfo } from '@/components/editor/EditorContext'
+import RemoteCursors from '@/components/editor/RemoteCursors'
+import { CRDTManager } from '@/lib/collaboration/crdt'
+import { AuditTrailRecorder } from '@/lib/collaboration/auditTrail'
+import ShareModal from '@/components/editor/ShareModal'
+import ActivityHistorySidebar, { type AuditEntry } from '@/components/editor/ActivityHistorySidebar'
+import CollaborationToast, { type CollaborationNotification } from '@/components/editor/CollaborationToast'
+import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
 
 // LocalStorage key prefix for draft saves
 const DRAFT_KEY_PREFIX = 'vnwrite-draft-'
 
-// Debounce delay in ms
-const AUTOSAVE_DEBOUNCE_MS = 1000
+// Debounce delay for LocalStorage draft saves
+const AUTOSAVE_DEBOUNCE_MS = 5000
 
 type ContextMenuState = {
   x: number
@@ -55,7 +65,11 @@ type ConditionEditorState = {
 type FlowchartEditorProps = {
   projectId: string
   projectName: string
+  userId: string
+  userDisplayName: string
+  isOwner: boolean
   initialData: FlowchartData
+  needsMigration?: boolean
 }
 
 // Convert our FlowchartNode type to React Flow Node type
@@ -155,75 +169,35 @@ function isValidFlowchartData(data: unknown): data is FlowchartData {
   return true
 }
 
-// Ren'Py export types
-type RenpyDialogueNode = {
-  type: 'dialogue'
-  speaker: string
-  text: string
-  next?: string
-  condition?: Condition
-}
-
-type RenpyMenuChoice = {
-  label: string
-  next?: string
-  condition?: Condition
-}
-
-type RenpyMenuNode = {
-  type: 'menu'
-  prompt: string
-  choices: RenpyMenuChoice[]
-}
-
-type RenpyVariableNode = {
-  type: 'variable'
-  name: string
-  operation: 'set' | 'add' | 'subtract'
-  value: number
-  next?: string
-  condition?: Condition
-}
-
-type RenpyNode = RenpyDialogueNode | RenpyMenuNode | RenpyVariableNode
-
-type RenpyExport = {
-  projectName: string
-  exportedAt: string
-  sections: Record<string, RenpyNode[]>
-}
-
 // Find the first node (node with no incoming edges)
 function findFirstNode(nodes: FlowchartNode[], edges: FlowchartEdge[]): FlowchartNode | null {
   const targetIds = new Set(edges.map((e) => e.target))
   const startNodes = nodes.filter((n) => !targetIds.has(n.id))
-  // Return the first start node, or the first node if all have incoming edges
   return startNodes[0] || nodes[0] || null
 }
 
-// Get outgoing edge from a node (for dialogue and variable nodes)
+// Get outgoing edge from a node
 function getOutgoingEdge(nodeId: string, edges: FlowchartEdge[], sourceHandle?: string): FlowchartEdge | undefined {
   return edges.find((e) => e.source === nodeId && (sourceHandle === undefined || e.sourceHandle === sourceHandle))
 }
 
-// Get all outgoing edges from a node (for choice nodes)
+// Get all outgoing edges from a node
 function getOutgoingEdges(nodeId: string, edges: FlowchartEdge[]): FlowchartEdge[] {
   return edges.filter((e) => e.source === nodeId)
 }
 
-// Convert flowchart to Ren'Py format using graph traversal
+// Convert flowchart to Ren'Py JSON format
 function convertToRenpyFormat(
   nodes: FlowchartNode[],
   edges: FlowchartEdge[],
   projectName: string
-): RenpyExport {
+): { projectName: string; exportedAt: string; sections: Record<string, unknown[]> } {
   const nodeMap = new Map<string, FlowchartNode>(nodes.map((n) => [n.id, n]))
   const visited = new Set<string>()
-  const sections: Record<string, RenpyNode[]> = {}
+  const sections: Record<string, unknown[]> = {}
   let currentSectionName = 'start'
-  let currentSection: RenpyNode[] = []
+  let currentSection: unknown[] = []
 
-  // Helper to get or create a label for a node
   const nodeLabels = new Map<string, string>()
   let labelCounter = 0
 
@@ -231,7 +205,6 @@ function convertToRenpyFormat(
     if (!nodeLabels.has(nodeId)) {
       const node = nodeMap.get(nodeId)
       if (node?.type === 'dialogue' && node.data.speaker) {
-        // Use speaker name as part of label if available
         nodeLabels.set(nodeId, `section_${node.data.speaker.toLowerCase().replace(/\s+/g, '_')}_${labelCounter++}`)
       } else {
         nodeLabels.set(nodeId, `section_${labelCounter++}`)
@@ -240,7 +213,6 @@ function convertToRenpyFormat(
     return nodeLabels.get(nodeId)!
   }
 
-  // Process a node and its successors
   function processNode(nodeId: string): void {
     if (visited.has(nodeId)) return
     visited.add(nodeId)
@@ -250,141 +222,73 @@ function convertToRenpyFormat(
 
     if (node.type === 'dialogue') {
       const outgoingEdge = getOutgoingEdge(nodeId, edges)
-      const renpyNode: RenpyDialogueNode = {
+      const renpyNode: Record<string, unknown> = {
         type: 'dialogue',
         speaker: node.data.speaker || '',
         text: node.data.text,
       }
-
       if (outgoingEdge) {
-        // Check if target node is already visited (creates a jump)
-        if (visited.has(outgoingEdge.target)) {
-          renpyNode.next = getNodeLabel(outgoingEdge.target)
-        } else {
-          renpyNode.next = outgoingEdge.target
-        }
+        renpyNode.next = visited.has(outgoingEdge.target) ? getNodeLabel(outgoingEdge.target) : outgoingEdge.target
         if (outgoingEdge.data?.condition) {
           renpyNode.condition = outgoingEdge.data.condition
         }
       }
-
       currentSection.push(renpyNode)
-
-      // Process next node if not visited
       if (outgoingEdge && !visited.has(outgoingEdge.target)) {
         processNode(outgoingEdge.target)
       }
     } else if (node.type === 'choice') {
-      const outgoingEdges = getOutgoingEdges(nodeId, edges)
-
-      // Map options to their corresponding edges
-      const choices: RenpyMenuChoice[] = node.data.options.map((option, index) => {
-        // Find edge for this option handle
-        const optionEdge = outgoingEdges.find((e) => e.sourceHandle === `option-${index}`)
-        const choice: RenpyMenuChoice = {
-          label: option.label || `Option ${index + 1}`,
+      const outEdges = getOutgoingEdges(nodeId, edges)
+      const choices = outEdges.map((edge) => {
+        const choiceData: Record<string, unknown> = {
+          label: edge.sourceHandle || 'Choice',
+          next: edge.target,
         }
-
-        if (optionEdge) {
-          // If target is visited, use label; otherwise use target id
-          if (visited.has(optionEdge.target)) {
-            choice.next = getNodeLabel(optionEdge.target)
-          } else {
-            choice.next = optionEdge.target
-          }
-          if (optionEdge.data?.condition) {
-            choice.condition = optionEdge.data.condition
-          }
+        if (edge.data?.condition) {
+          choiceData.condition = edge.data.condition
         }
-
-        // Per-option condition (visibility condition) takes priority over edge condition
-        if (option.condition) {
-          choice.condition = option.condition
-        }
-
-        return choice
+        return choiceData
       })
-
-      const renpyNode: RenpyMenuNode = {
+      currentSection.push({
         type: 'menu',
         prompt: node.data.prompt || '',
         choices,
-      }
-
-      currentSection.push(renpyNode)
-
-      // Save current section before processing branches
-      sections[currentSectionName] = currentSection
-
-      // Process each branch in a new section
-      for (const choice of choices) {
-        if (choice.next && !visited.has(choice.next)) {
-          const targetNode = nodeMap.get(choice.next)
-          if (targetNode) {
-            // Start new section for this branch
-            currentSectionName = getNodeLabel(choice.next)
-            currentSection = []
-            processNode(choice.next)
-            if (currentSection.length > 0) {
-              sections[currentSectionName] = currentSection
-            }
-          }
+      })
+      // Process each choice target as a new section
+      outEdges.forEach((edge) => {
+        if (!visited.has(edge.target)) {
+          sections[currentSectionName] = currentSection
+          currentSectionName = getNodeLabel(edge.target)
+          currentSection = []
+          processNode(edge.target)
         }
-      }
+      })
     } else if (node.type === 'variable') {
       const outgoingEdge = getOutgoingEdge(nodeId, edges)
-      const renpyNode: RenpyVariableNode = {
+      const renpyNode: Record<string, unknown> = {
         type: 'variable',
-        name: node.data.variableName,
-        operation: node.data.operation,
-        value: node.data.value,
+        name: node.data.variableName || '',
+        operation: node.data.operation || 'set',
+        value: node.data.value ?? 0,
       }
-
       if (outgoingEdge) {
-        if (visited.has(outgoingEdge.target)) {
-          renpyNode.next = getNodeLabel(outgoingEdge.target)
-        } else {
-          renpyNode.next = outgoingEdge.target
-        }
+        renpyNode.next = visited.has(outgoingEdge.target) ? getNodeLabel(outgoingEdge.target) : outgoingEdge.target
         if (outgoingEdge.data?.condition) {
           renpyNode.condition = outgoingEdge.data.condition
         }
       }
-
       currentSection.push(renpyNode)
-
       if (outgoingEdge && !visited.has(outgoingEdge.target)) {
         processNode(outgoingEdge.target)
       }
     }
   }
 
-  // Find and process starting from the first node
-  const firstNode = findFirstNode(nodes, edges)
-  if (firstNode) {
-    processNode(firstNode.id)
-    // Save the final section if it has content
-    if (currentSection.length > 0 && !sections[currentSectionName]) {
-      sections[currentSectionName] = currentSection
-    }
+  const startNode = findFirstNode(nodes, edges)
+  if (startNode) {
+    processNode(startNode.id)
   }
-
-  // Replace node IDs in next fields with proper labels
-  for (const sectionNodes of Object.values(sections)) {
-    for (const renpyNode of sectionNodes) {
-      if (renpyNode.type === 'dialogue' || renpyNode.type === 'variable') {
-        if (renpyNode.next && nodeLabels.has(renpyNode.next)) {
-          renpyNode.next = nodeLabels.get(renpyNode.next)
-        }
-      } else if (renpyNode.type === 'menu') {
-        for (const choice of renpyNode.choices) {
-          if (choice.next && nodeLabels.has(choice.next)) {
-            choice.next = nodeLabels.get(choice.next)
-          }
-        }
-      }
-    }
-  }
+  sections[currentSectionName] = currentSection
 
   return {
     projectName,
@@ -393,8 +297,170 @@ function convertToRenpyFormat(
   }
 }
 
+const RANDOM_COLORS = [
+  '#EF4444', '#F97316', '#F59E0B', '#10B981',
+  '#3B82F6', '#8B5CF6', '#EC4899', '#14B8A6',
+  '#6366F1', '#F43F5E', '#84CC16', '#06B6D4',
+]
+
+function randomHexColor(): string {
+  return RANDOM_COLORS[Math.floor(Math.random() * RANDOM_COLORS.length)]
+}
+
+// Generate a consistent color from a user ID hash (same logic as PresenceAvatars)
+function getUserColor(userId: string): string {
+  let hash = 0
+  for (let i = 0; i < userId.length; i++) {
+    hash = ((hash << 5) - hash + userId.charCodeAt(i)) | 0
+  }
+  return RANDOM_COLORS[Math.abs(hash) % RANDOM_COLORS.length]
+}
+
+// Determine the action type for a revert audit entry
+function getRevertActionType(originalActionType: string): string {
+  switch (originalActionType) {
+    case 'node_add': return 'node_delete' // reverting an add = deleting
+    case 'node_delete': return 'node_add' // reverting a delete = adding back
+    case 'node_update': return 'node_update' // reverting an update = updating back
+    case 'edge_add': return 'edge_delete'
+    case 'edge_delete': return 'edge_add'
+    case 'edge_update': return 'edge_update'
+    default: return originalActionType
+  }
+}
+
+// Compute auto-migration of existing free-text values to character/variable definitions
+function computeMigration(initialData: FlowchartData, shouldMigrate: boolean) {
+  if (!shouldMigrate) {
+    return {
+      characters: initialData.characters,
+      variables: initialData.variables,
+      nodes: initialData.nodes,
+      edges: initialData.edges,
+      toastMessage: null as string | null,
+    }
+  }
+
+  // Collect unique speaker names from dialogue nodes
+  const speakerNames = new Set<string>()
+  initialData.nodes.forEach((node) => {
+    if (node.type === 'dialogue' && node.data?.speaker) {
+      speakerNames.add(node.data.speaker)
+    }
+  })
+
+  // Create character definitions from unique speaker names
+  const newCharacters: Character[] = []
+  const speakerToCharacterId = new Map<string, string>()
+  speakerNames.forEach((name) => {
+    const id = nanoid()
+    newCharacters.push({ id, name, color: randomHexColor() })
+    speakerToCharacterId.set(name, id)
+  })
+
+  // Collect unique variable names from variable nodes, edge conditions, and choice option conditions
+  const variableNames = new Set<string>()
+  initialData.nodes.forEach((node) => {
+    if (node.type === 'variable' && node.data.variableName) {
+      variableNames.add(node.data.variableName)
+    }
+    if (node.type === 'choice' && node.data.options) {
+      node.data.options.forEach((opt) => {
+        if (opt.condition?.variableName) {
+          variableNames.add(opt.condition.variableName)
+        }
+      })
+    }
+  })
+  initialData.edges.forEach((edge) => {
+    if (edge.data?.condition?.variableName) {
+      variableNames.add(edge.data.condition.variableName)
+    }
+  })
+
+  // Create variable definitions from unique variable names
+  const newVariables: Variable[] = []
+  const varNameToId = new Map<string, string>()
+  variableNames.forEach((name) => {
+    const id = nanoid()
+    newVariables.push({ id, name, type: 'numeric', initialValue: 0 })
+    varNameToId.set(name, id)
+  })
+
+  // If nothing to migrate, return original data
+  if (newCharacters.length === 0 && newVariables.length === 0) {
+    return {
+      characters: initialData.characters,
+      variables: initialData.variables,
+      nodes: initialData.nodes,
+      edges: initialData.edges,
+      toastMessage: null as string | null,
+    }
+  }
+
+  // Update nodes with characterId/variableId references
+  const migratedNodes = initialData.nodes.map((node) => {
+    if (node.type === 'dialogue' && node.data.speaker) {
+      const characterId = speakerToCharacterId.get(node.data.speaker)
+      if (characterId) {
+        return { ...node, data: { ...node.data, characterId } }
+      }
+    }
+    if (node.type === 'variable' && node.data.variableName) {
+      const variableId = varNameToId.get(node.data.variableName)
+      if (variableId) {
+        return { ...node, data: { ...node.data, variableId } }
+      }
+    }
+    if (node.type === 'choice' && node.data.options) {
+      const updatedOptions = node.data.options.map((opt) => {
+        if (opt.condition?.variableName) {
+          const variableId = varNameToId.get(opt.condition.variableName)
+          if (variableId) {
+            return { ...opt, condition: { ...opt.condition, variableId } }
+          }
+        }
+        return opt
+      })
+      return { ...node, data: { ...node.data, options: updatedOptions } }
+    }
+    return node
+  }) as typeof initialData.nodes
+
+  // Update edges with variableId references
+  const migratedEdges = initialData.edges.map((edge) => {
+    if (edge.data?.condition?.variableName) {
+      const variableId = varNameToId.get(edge.data.condition.variableName)
+      if (variableId) {
+        return {
+          ...edge,
+          data: { ...edge.data, condition: { ...edge.data.condition, variableId } },
+        }
+      }
+    }
+    return edge
+  })
+
+  // Build toast message
+  const parts: string[] = []
+  if (newCharacters.length > 0) {
+    parts.push(`${newCharacters.length} character${newCharacters.length > 1 ? 's' : ''}`)
+  }
+  if (newVariables.length > 0) {
+    parts.push(`${newVariables.length} variable${newVariables.length > 1 ? 's' : ''}`)
+  }
+
+  return {
+    characters: newCharacters,
+    variables: newVariables,
+    nodes: migratedNodes,
+    edges: migratedEdges,
+    toastMessage: `Auto-imported ${parts.join(' and ')} from existing data`,
+  }
+}
+
 // Inner component that uses useReactFlow hook
-function FlowchartEditorInner({ projectId, projectName, initialData }: FlowchartEditorProps) {
+function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName, isOwner, initialData, needsMigration }: FlowchartEditorProps) {
   // Define custom node types - memoized to prevent re-renders
   const nodeTypes: NodeTypes = useMemo(
     () => ({
@@ -449,11 +515,508 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     return { showPrompt: false, savedDraft: null }
   })
 
+  // Compute migrated data once on first render using a lazy state initializer
+  const [migratedData] = useState(() => computeMigration(initialData, !!needsMigration))
+
   const [nodes, setNodes, onNodesChange] = useNodesState(
-    toReactFlowNodes(initialData.nodes)
+    toReactFlowNodes(migratedData.nodes)
   )
   const [edges, setEdges, onEdgesChange] = useEdgesState(
-    toReactFlowEdges(initialData.edges)
+    toReactFlowEdges(migratedData.edges)
+  )
+
+  const [characters, setCharacters] = useState<Character[]>(migratedData.characters)
+  const [variables, setVariables] = useState<Variable[]>(migratedData.variables)
+
+  // Refs to always have the latest characters/variables for the CRDT persist callback
+  const charactersRef = useRef(characters)
+  const variablesRef = useRef(variables)
+  charactersRef.current = characters
+  variablesRef.current = variables
+  const [showSettings, setShowSettings] = useState(false)
+  const [showShare, setShowShare] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
+  const [toastMessage, setToastMessage] = useState<string | null>(migratedData.toastMessage)
+  const [validationIssues, setValidationIssues] = useState<ValidationIssue[] | null>(null)
+  const [warningNodeIds, setWarningNodeIds] = useState<Set<string>>(new Set())
+  const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected')
+  const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([])
+  const [remoteCursors, setRemoteCursors] = useState<RemoteCursor[]>([])
+  const realtimeRef = useRef<RealtimeConnection | null>(null)
+  const crdtRef = useRef<CRDTManager | null>(null)
+  const auditRef = useRef<AuditTrailRecorder | null>(null)
+  const cursorThrottleRef = useRef<number>(0)
+  const [collaborationNotifications, setCollaborationNotifications] = useState<CollaborationNotification[]>([])
+  const [nodeLocks, setNodeLocks] = useState<Map<string, NodeLockInfo>>(new Map())
+  const localLockRef = useRef<string | null>(null) // node ID currently locked by this user
+  const lockExpiryTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const isRevertingRef = useRef(false) // guards against double audit recording during revert
+
+  // Initialize CRDT manager and connect to Supabase Realtime channel on mount
+  useEffect(() => {
+    const supabase = createClient()
+
+    const crdtManager = new CRDTManager({
+      onNodesChange: (crdtNodes: FlowchartNode[]) => {
+        setNodes(toReactFlowNodes(crdtNodes))
+      },
+      onEdgesChange: (crdtEdges: FlowchartEdge[]) => {
+        setEdges(toReactFlowEdges(crdtEdges))
+      },
+      onPersist: async (persistNodes: FlowchartNode[], persistEdges: FlowchartEdge[]) => {
+        try {
+          // Auto-persist saves the current state for durability. We do NOT
+          // broadcast state-refresh here because CRDT already syncs nodes/edges
+          // via yjs-update broadcasts. Broadcasting here causes ping-pong:
+          // other clients fetch from DB, overwrite their local variables/characters,
+          // then their persist writes stale data back, causing a loop.
+          await supabase
+            .from('projects')
+            .update({
+              flowchart_data: {
+                nodes: persistNodes,
+                edges: persistEdges,
+                characters: charactersRef.current,
+                variables: variablesRef.current,
+              },
+            })
+            .eq('id', projectId)
+        } catch {
+          // Persistence failure is non-critical; will retry on next change
+        }
+      },
+    })
+
+    // Initialize CRDT document from initial data
+    crdtManager.initializeFromData(migratedData.nodes, migratedData.edges)
+    crdtRef.current = crdtManager
+
+    // Initialize audit trail recorder
+    const auditRecorder = new AuditTrailRecorder(projectId, userId)
+    auditRecorder.initialize(migratedData.nodes, migratedData.edges)
+    auditRef.current = auditRecorder
+
+    const connection = new RealtimeConnection(projectId, userId, userDisplayName, {
+      onConnectionStateChange: setConnectionState,
+      onPresenceSync: setPresenceUsers,
+      onPresenceJoin: (user) => {
+        setCollaborationNotifications((prev) => [
+          ...prev,
+          { id: nanoid(), displayName: user.displayName, type: 'join', color: getUserColor(user.userId) },
+        ])
+        // Send full CRDT state so the joining client gets caught up
+        crdtManager.broadcastFullState()
+      },
+      onPresenceLeave: (user) => {
+        setCollaborationNotifications((prev) => [
+          ...prev,
+          { id: nanoid(), displayName: user.displayName, type: 'leave', color: getUserColor(user.userId) },
+        ])
+      },
+      onCursorUpdate: (cursor) => {
+        setRemoteCursors((prev) => {
+          const existing = prev.findIndex((c) => c.userId === cursor.userId)
+          if (existing >= 0) {
+            const updated = [...prev]
+            updated[existing] = cursor
+            return updated
+          }
+          return [...prev, cursor]
+        })
+      },
+      onNodeLockUpdate: (lock: NodeLock | null, lockUserId: string) => {
+        setNodeLocks((prev) => {
+          const next = new Map(prev)
+          if (lock) {
+            next.set(lock.nodeId, { ...lock, color: getUserColor(lock.userId) })
+          } else {
+            // Remove any lock held by this user
+            for (const [nodeId, info] of next) {
+              if (info.userId === lockUserId) {
+                next.delete(nodeId)
+              }
+            }
+          }
+          return next
+        })
+      },
+      onCRDTUpdate: (update: number[]) => {
+        crdtManager.applyRemoteUpdate(update)
+      },
+      onStateRefresh: async () => {
+        try {
+          const sb = createClient()
+          const { data } = await sb
+            .from('projects')
+            .select('flowchart_data')
+            .eq('id', projectId)
+            .single()
+          if (data?.flowchart_data) {
+            const fd = data.flowchart_data as FlowchartData
+            setNodes(toReactFlowNodes(fd.nodes))
+            setEdges(toReactFlowEdges(fd.edges))
+            setCharacters(fd.characters)
+            setVariables(fd.variables)
+            crdtManager.refreshFromData(fd.nodes, fd.edges)
+          }
+        } catch {
+          // Non-critical: user can still manually refresh
+        }
+      },
+      onChannelSubscribed: (channel) => {
+        crdtManager.connectChannel(channel)
+      },
+    })
+    realtimeRef.current = connection
+    connection.connect()
+
+    return () => {
+      // Release any held lock before disconnecting
+      if (localLockRef.current) {
+        connection.broadcastNodeLock(null)
+        localLockRef.current = null
+      }
+      connection.disconnect()
+      realtimeRef.current = null
+      crdtManager.destroy()
+      crdtRef.current = null
+      auditRecorder.destroy()
+      auditRef.current = null
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, userId, userDisplayName])
+
+  // Manage connection lifecycle based on visibility and user activity
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        realtimeRef.current?.notifyVisibilityResumed()
+      }
+    }
+
+    // Throttle activity notifications to avoid excessive calls
+    let activityThrottled = false
+    const throttledActivity = () => {
+      if (activityThrottled) return
+      activityThrottled = true
+      realtimeRef.current?.notifyActivity()
+      setTimeout(() => { activityThrottled = false }, 10_000)
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    document.addEventListener('mousedown', throttledActivity)
+    document.addEventListener('keydown', throttledActivity)
+    document.addEventListener('scroll', throttledActivity, true)
+    document.addEventListener('mousemove', throttledActivity)
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+      document.removeEventListener('mousedown', throttledActivity)
+      document.removeEventListener('keydown', throttledActivity)
+      document.removeEventListener('scroll', throttledActivity, true)
+      document.removeEventListener('mousemove', throttledActivity)
+    }
+  }, [])
+
+  // Sync local React Flow state changes to CRDT (skip remote-originated updates)
+  const nodesForCRDT = useMemo(() => {
+    return nodes.map((node) => ({
+      id: node.id,
+      type: node.type as 'dialogue' | 'choice' | 'variable',
+      position: node.position,
+      data: node.data,
+    })) as FlowchartNode[]
+  }, [nodes])
+
+  const edgesForCRDT = useMemo(() => {
+    return edges.map((edge) => ({
+      id: edge.id,
+      source: edge.source,
+      sourceHandle: edge.sourceHandle,
+      target: edge.target,
+      targetHandle: edge.targetHandle,
+      data: edge.data,
+    })) as FlowchartEdge[]
+  }, [edges])
+
+  useEffect(() => {
+    crdtRef.current?.updateNodes(nodesForCRDT)
+    if (!isRevertingRef.current) {
+      auditRef.current?.recordNodeChanges(nodesForCRDT)
+    }
+  }, [nodesForCRDT])
+
+  useEffect(() => {
+    crdtRef.current?.updateEdges(edgesForCRDT)
+    if (!isRevertingRef.current) {
+      auditRef.current?.recordEdgeChanges(edgesForCRDT)
+    }
+  }, [edgesForCRDT])
+
+  // Broadcast cursor position on mouse move (throttled to 50ms)
+  const handleMouseMove = useCallback(
+    (event: React.MouseEvent) => {
+      const now = Date.now()
+      if (now - cursorThrottleRef.current < 50) return
+      cursorThrottleRef.current = now
+
+      const connection = realtimeRef.current
+      if (!connection) return
+
+      // Convert screen position to flow coordinates
+      const bounds = event.currentTarget.getBoundingClientRect()
+      const screenX = event.clientX - bounds.left
+      const screenY = event.clientY - bounds.top
+      const flowPosition = screenToFlowPosition({ x: screenX, y: screenY })
+
+      connection.broadcastCursor(flowPosition)
+    },
+    [screenToFlowPosition]
+  )
+
+  // Remove cursors and locks for users who leave
+  useEffect(() => {
+    setRemoteCursors((prev) =>
+      prev.filter((cursor) =>
+        presenceUsers.some((u) => u.userId === cursor.userId)
+      )
+    )
+    setNodeLocks((prev) => {
+      const next = new Map(prev)
+      let changed = false
+      for (const [nodeId, info] of next) {
+        if (!presenceUsers.some((u) => u.userId === info.userId)) {
+          next.delete(nodeId)
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [presenceUsers])
+
+  // Lock auto-expiry: expire locks after 60 seconds of inactivity
+  useEffect(() => {
+    const LOCK_EXPIRY_MS = 60_000
+    lockExpiryTimerRef.current = setInterval(() => {
+      const now = Date.now()
+      setNodeLocks((prev) => {
+        const next = new Map(prev)
+        let changed = false
+        for (const [nodeId, info] of next) {
+          if (now - info.lockedAt > LOCK_EXPIRY_MS) {
+            next.delete(nodeId)
+            changed = true
+          }
+        }
+        return changed ? next : prev
+      })
+    }, 5000) // Check every 5 seconds
+
+    return () => {
+      if (lockExpiryTimerRef.current) {
+        clearInterval(lockExpiryTimerRef.current)
+        lockExpiryTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const handleDismissNotification = useCallback((id: string) => {
+    setCollaborationNotifications((prev) => prev.filter((n) => n.id !== id))
+  }, [])
+
+  const handleHistorySelectEntity = useCallback((entityId: string, actionType: string) => {
+    if (actionType.startsWith('node_')) {
+      // Select the node on the canvas
+      setNodes((nds) =>
+        nds.map((n) => ({ ...n, selected: n.id === entityId }))
+      )
+      setEdges((eds) =>
+        eds.map((e) => ({ ...e, selected: false }))
+      )
+    } else if (actionType.startsWith('edge_')) {
+      // Select the edge on the canvas
+      setEdges((eds) =>
+        eds.map((e) => ({ ...e, selected: e.id === entityId }))
+      )
+      setNodes((nds) =>
+        nds.map((n) => ({ ...n, selected: false }))
+      )
+    }
+  }, [setNodes, setEdges])
+
+  const handleRevertEntry = useCallback((entry: AuditEntry) => {
+    const { action_type, entity_id, previous_state, new_state } = entry
+
+    // Guard against double audit recording - we write our own audit entry for the revert
+    isRevertingRef.current = true
+    // Reset after React has processed the state updates
+    setTimeout(() => { isRevertingRef.current = false }, 0)
+
+    if (action_type === 'node_add') {
+      // Revert an addition = delete the node
+      setNodes((nds) => nds.filter((n) => n.id !== entity_id))
+      // Also remove any edges connected to this node
+      setEdges((eds) => eds.filter((e) => e.source !== entity_id && e.target !== entity_id))
+    } else if (action_type === 'node_update') {
+      // Revert an update = restore previous state
+      if (previous_state) {
+        const prevNode = previous_state as unknown as FlowchartNode
+        setNodes((nds) =>
+          nds.map((n) =>
+            n.id === entity_id
+              ? { ...n, position: prevNode.position, data: prevNode.data }
+              : n
+          )
+        )
+      }
+    } else if (action_type === 'node_delete') {
+      // Revert a deletion = re-create the node from previous_state
+      if (previous_state) {
+        const prevNode = previous_state as unknown as FlowchartNode
+        const newReactFlowNode: Node = {
+          id: prevNode.id,
+          type: prevNode.type,
+          position: prevNode.position,
+          data: prevNode.data,
+        }
+        setNodes((nds) => [...nds, newReactFlowNode])
+      }
+    } else if (action_type === 'edge_add') {
+      // Revert an edge addition = delete the edge
+      setEdges((eds) => eds.filter((e) => e.id !== entity_id))
+    } else if (action_type === 'edge_update') {
+      // Revert an edge update = restore previous state
+      if (previous_state) {
+        const prevEdge = previous_state as unknown as FlowchartEdge
+        setEdges((eds) =>
+          eds.map((e) =>
+            e.id === entity_id
+              ? {
+                  ...e,
+                  source: prevEdge.source,
+                  sourceHandle: prevEdge.sourceHandle,
+                  target: prevEdge.target,
+                  targetHandle: prevEdge.targetHandle,
+                  data: prevEdge.data,
+                }
+              : e
+          )
+        )
+      }
+    } else if (action_type === 'edge_delete') {
+      // Revert an edge deletion = re-create the edge from previous_state
+      if (previous_state) {
+        const prevEdge = previous_state as unknown as FlowchartEdge
+        const newReactFlowEdge: Edge = {
+          id: prevEdge.id,
+          source: prevEdge.source,
+          sourceHandle: prevEdge.sourceHandle,
+          target: prevEdge.target,
+          targetHandle: prevEdge.targetHandle,
+          data: prevEdge.data,
+          type: 'conditional',
+          markerEnd: { type: MarkerType.ArrowClosed },
+        }
+        setEdges((eds) => [...eds, newReactFlowEdge])
+      }
+    }
+
+    // Record the revert as a new audit trail entry (fire-and-forget)
+    const supabase = createClient()
+    const revertActionType = getRevertActionType(action_type)
+    supabase
+      .from('audit_trail')
+      .insert({
+        project_id: projectId,
+        user_id: userId,
+        action_type: revertActionType,
+        entity_id,
+        previous_state: new_state, // "previous" for the revert is the current state (which was new_state)
+        new_state: previous_state, // "new" for the revert is what we're restoring to
+      })
+      .then(({ error }) => {
+        if (error) {
+          console.error('[Revert] Failed to write revert audit entry:', error)
+        }
+      })
+
+    setToast({ message: 'Change reverted successfully', type: 'success' })
+  }, [setNodes, setEdges, projectId, userId])
+
+  const handleNodeFocus = useCallback((nodeId: string) => {
+    // Broadcast lock for this node
+    localLockRef.current = nodeId
+    realtimeRef.current?.broadcastNodeLock(nodeId)
+  }, [])
+
+  const handleNodeBlur = useCallback(() => {
+    // Release lock
+    if (localLockRef.current) {
+      localLockRef.current = null
+      realtimeRef.current?.broadcastNodeLock(null)
+    }
+  }, [])
+
+  const handleAddCharacter = useCallback(
+    (name: string, color: string): string => {
+      const id = nanoid()
+      const newCharacter: Character = { id, name, color }
+      setCharacters((prev) => [...prev, newCharacter])
+      return id
+    },
+    []
+  )
+
+  const handleAddVariableDefinition = useCallback(
+    (name: string, type: 'numeric' | 'string' | 'boolean', initialValue: number | string | boolean): string => {
+      const id = nanoid()
+      const newVariable: Variable = { id, name, type, initialValue }
+      setVariables((prev) => [...prev, newVariable])
+      return id
+    },
+    []
+  )
+
+  const editorContextValue = useMemo(
+    () => ({
+      characters,
+      onAddCharacter: handleAddCharacter,
+      variables,
+      onAddVariable: handleAddVariableDefinition,
+      nodeLocks,
+      onNodeFocus: handleNodeFocus,
+      onNodeBlur: handleNodeBlur,
+    }),
+    [characters, handleAddCharacter, variables, handleAddVariableDefinition, nodeLocks, handleNodeFocus, handleNodeBlur]
+  )
+
+  const getCharacterUsageCount = useCallback(
+    (characterId: string) => {
+      return nodes.filter((n) => n.type === 'dialogue' && n.data?.characterId === characterId).length
+    },
+    [nodes]
+  )
+
+  const getVariableUsageCount = useCallback(
+    (variableId: string) => {
+      const nodeCount = nodes.filter(
+        (n) => n.type === 'variable' && n.data?.variableId === variableId
+      ).length
+      const edgeCount = edges.filter(
+        (e) => e.data?.condition?.variableId === variableId
+      ).length
+      const choiceOptionCount = nodes.filter(
+        (n) => n.type === 'choice'
+      ).reduce((count, n) => {
+        const options = n.data?.options || []
+        return count + options.filter(
+          (opt: { condition?: { variableId?: string } }) => opt.condition?.variableId === variableId
+        ).length
+      }, 0)
+      return nodeCount + edgeCount + choiceOptionCount
+    },
+    [nodes, edges]
   )
 
   // Track debounce timer
@@ -474,6 +1037,8 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
       const currentData: FlowchartData = {
         nodes: fromReactFlowNodes(nodes),
         edges: fromReactFlowEdges(edges),
+        characters,
+        variables,
       }
       saveDraft(projectId, currentData)
     }, AUTOSAVE_DEBOUNCE_MS)
@@ -484,16 +1049,18 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
         clearTimeout(saveTimerRef.current)
       }
     }
-  }, [nodes, edges, projectId, draftState.showPrompt])
+  }, [nodes, edges, characters, variables, projectId, draftState.showPrompt])
 
   // Calculate dirty state by comparing current data with last saved data
   const isDirty = useMemo(() => {
     const currentData: FlowchartData = {
       nodes: fromReactFlowNodes(nodes),
       edges: fromReactFlowEdges(edges),
+      characters,
+      variables,
     }
     return !flowchartDataEquals(currentData, lastSavedDataRef.current)
-  }, [nodes, edges])
+  }, [nodes, edges, characters, variables])
 
   // Browser beforeunload warning when dirty
   useEffect(() => {
@@ -613,6 +1180,8 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
       const flowchartData: FlowchartData = {
         nodes: fromReactFlowNodes(nodes),
         edges: fromReactFlowEdges(edges),
+        characters,
+        variables,
       }
 
       const { error } = await supabase
@@ -633,6 +1202,9 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
       // Update last saved data ref to mark as not dirty
       lastSavedDataRef.current = flowchartData
 
+      // Notify other connected clients to refresh from the database
+      realtimeRef.current?.broadcastStateRefresh()
+
       setToast({ message: 'Project saved successfully', type: 'success' })
     } catch (error) {
       console.error('Failed to save project:', error)
@@ -644,7 +1216,7 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     } finally {
       setIsSaving(false)
     }
-  }, [isSaving, nodes, edges, projectId])
+  }, [isSaving, nodes, edges, characters, variables, projectId])
 
   // Keep ref updated with latest handleSave
   handleSaveRef.current = handleSave
@@ -654,6 +1226,8 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     const flowchartData: FlowchartData = {
       nodes: fromReactFlowNodes(nodes),
       edges: fromReactFlowEdges(edges),
+      characters,
+      variables,
     }
 
     // Create pretty-printed JSON
@@ -675,7 +1249,7 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     // Cleanup
     document.body.removeChild(link)
     URL.revokeObjectURL(url)
-  }, [nodes, edges, projectName])
+  }, [nodes, edges, characters, variables, projectName])
 
   const handleExportRenpy = useCallback(() => {
     // Convert React Flow state to our flowchart types
@@ -716,14 +1290,27 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     setToast({ message: 'Exported to Ren\'Py format successfully', type: 'success' })
   }, [nodes, edges, projectName])
 
+  const handleExportAnyway = useCallback(() => {
+    setValidationIssues(null)
+    setWarningNodeIds(new Set())
+    handleExportRenpy()
+  }, [handleExportRenpy])
+
+  const handleExportCancel = useCallback(() => {
+    setValidationIssues(null)
+    setWarningNodeIds(new Set())
+  }, [])
+
   // Check if current flowchart has unsaved changes
   const hasUnsavedChanges = useCallback(() => {
     const currentData: FlowchartData = {
       nodes: fromReactFlowNodes(nodes),
       edges: fromReactFlowEdges(edges),
+      characters,
+      variables,
     }
     return !flowchartDataEquals(currentData, initialData)
-  }, [nodes, edges, initialData])
+  }, [nodes, edges, characters, variables, initialData])
 
   // Load imported data into React Flow
   const loadImportedData = useCallback(
@@ -809,12 +1396,30 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     console.log('Deleted edges:', deletedEdges.map((e) => e.id))
   }, [])
 
+  // Handle edge click to open condition editor
+  const onEdgeClick = useCallback((_event: React.MouseEvent, edge: Edge) => {
+    setSelectedEdgeId(edge.id)
+  }, [])
+
+  // Handle condition change from ConditionEditor
+  const handleConditionChange = useCallback(
+    (edgeId: string, condition: Condition | undefined) => {
+      setEdges((eds) =>
+        eds.map((edge) =>
+          edge.id === edgeId
+            ? { ...edge, data: condition ? { condition } : undefined }
+            : edge
+        )
+      )
+    },
+    [setEdges]
+  )
+
   // Context menu handlers
   const closeContextMenu = useCallback(() => {
     setContextMenu(null)
   }, [])
 
-  // Handle right-click on canvas (pane)
   const onPaneContextMenu = useCallback(
     (event: React.MouseEvent) => {
       event.preventDefault()
@@ -827,7 +1432,6 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     []
   )
 
-  // Handle right-click on node
   const onNodeContextMenu: NodeMouseHandler = useCallback(
     (event, node) => {
       event.preventDefault()
@@ -841,7 +1445,6 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     []
   )
 
-  // Handle right-click on edge
   const onEdgeContextMenu: EdgeMouseHandler = useCallback(
     (event, edge) => {
       event.preventDefault()
@@ -855,19 +1458,15 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     []
   )
 
-  // Add node at specific position (for context menu)
   const handleAddNodeAtPosition = useCallback(
     (type: 'dialogue' | 'choice' | 'variable') => {
       if (!contextMenu) return
-
-      // Convert screen position to flow position
       const position = screenToFlowPosition({
         x: contextMenu.x,
         y: contextMenu.y,
       })
 
       let newNode: Node
-
       if (type === 'dialogue') {
         newNode = {
           id: nanoid(),
@@ -902,23 +1501,23 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
       }
 
       setNodes((nodes) => [...nodes, newNode])
+      setContextMenu(null)
     },
     [contextMenu, screenToFlowPosition, setNodes]
   )
 
-  // Delete selected node from context menu
   const handleDeleteNode = useCallback(() => {
     if (!contextMenu?.nodeId) return
     setNodes((nodes) => nodes.filter((n) => n.id !== contextMenu.nodeId))
+    setContextMenu(null)
   }, [contextMenu, setNodes])
 
-  // Delete selected edge from context menu
   const handleDeleteEdge = useCallback(() => {
     if (!contextMenu?.edgeId) return
     setEdges((edges) => edges.filter((e) => e.id !== contextMenu.edgeId))
+    setContextMenu(null)
   }, [contextMenu, setEdges])
 
-  // Open condition editor for an edge
   const openConditionEditor = useCallback(
     (edgeId: string) => {
       const edge = edges.find((e) => e.id === edgeId)
@@ -931,13 +1530,12 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     [edges]
   )
 
-  // Add condition to edge (opens ConditionEditor modal)
   const handleAddCondition = useCallback(() => {
     if (!contextMenu?.edgeId) return
     openConditionEditor(contextMenu.edgeId)
+    setContextMenu(null)
   }, [contextMenu, openConditionEditor])
 
-  // Handle double-click on edge to open condition editor
   const onEdgeDoubleClick = useCallback(
     (_event: React.MouseEvent, edge: Edge) => {
       openConditionEditor(edge.id)
@@ -945,264 +1543,143 @@ function FlowchartEditorInner({ projectId, projectName, initialData }: Flowchart
     [openConditionEditor]
   )
 
-  // Save condition to edge
-  const handleSaveCondition = useCallback(
-    (edgeId: string, condition: Condition) => {
-      setEdges((eds) =>
-        eds.map((edge) =>
-          edge.id === edgeId
-            ? { ...edge, data: { ...edge.data, condition } }
-            : edge
-        )
-      )
-      setConditionEditor(null)
-    },
-    [setEdges]
+  // Apply warning styles to nodes with undefined references
+  const styledNodes = useMemo(
+    () =>
+      warningNodeIds.size === 0
+        ? nodes
+        : nodes.map((node) =>
+            warningNodeIds.has(node.id)
+              ? { ...node, className: 'export-warning-node' }
+              : node
+          ),
+    [nodes, warningNodeIds]
   )
 
-  // Remove condition from edge
-  const handleRemoveCondition = useCallback(
-    (edgeId: string) => {
-      setEdges((eds) =>
-        eds.map((edge) => {
-          if (edge.id !== edgeId) return edge
-          // Remove condition from data
-          const newData = { ...edge.data }
-          delete newData.condition
-          return { ...edge, data: newData }
-        })
-      )
-      setConditionEditor(null)
-    },
-    [setEdges]
+  // Get the selected edge's condition data
+  const selectedEdge = useMemo(
+    () => (selectedEdgeId ? edges.find((e) => e.id === selectedEdgeId) : null),
+    [selectedEdgeId, edges]
   )
-
-  // Close condition editor
-  const closeConditionEditor = useCallback(() => {
-    setConditionEditor(null)
-  }, [])
-
-  // Router for navigation
-  const router = useRouter()
-
-  // Handle back button click - show warning if dirty
-  const handleBackClick = useCallback(() => {
-    if (isDirty) {
-      setShowNavigationWarning(true)
-    } else {
-      router.push('/dashboard')
-    }
-  }, [isDirty, router])
-
-  // Confirm navigation (discard unsaved changes)
-  const handleConfirmNavigation = useCallback(() => {
-    setShowNavigationWarning(false)
-    router.push('/dashboard')
-  }, [router])
-
-  // Cancel navigation
-  const handleCancelNavigation = useCallback(() => {
-    setShowNavigationWarning(false)
-  }, [])
 
   return (
-    <div className="flex h-screen w-full flex-col">
-      {/* Editor header with back button and project name */}
-      <header className="flex items-center justify-between border-b border-zinc-200 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-900">
-        <div className="flex items-center gap-4">
-          <button
-            onClick={handleBackClick}
-            className="text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-50"
-            aria-label="Back to dashboard"
+    <EditorProvider value={editorContextValue}>
+      <div className="flex h-screen w-full flex-col">
+        <Toolbar
+          onAddDialogue={handleAddDialogue}
+          onAddChoice={handleAddChoice}
+          onAddVariable={handleAddVariable}
+          onSave={handleSave}
+          isSaving={isSaving}
+          onExport={handleExport}
+          onExportRenpy={handleExportRenpy}
+          onImport={handleImport}
+          onProjectSettings={() => setShowSettings(true)}
+          onShare={() => setShowShare(true)}
+          onHistory={() => setShowHistory((v) => !v)}
+          connectionState={connectionState}
+          presenceUsers={presenceUsers}
+        />
+        <div className="relative flex-1" onMouseMove={handleMouseMove}>
+          <ReactFlow
+            nodes={styledNodes}
+            edges={edges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onEdgesDelete={onEdgesDelete}
+            onEdgeClick={onEdgeClick}
+            onConnect={onConnect}
+            onPaneContextMenu={onPaneContextMenu}
+            onNodeContextMenu={onNodeContextMenu}
+            onEdgeContextMenu={onEdgeContextMenu}
+            onEdgeDoubleClick={onEdgeDoubleClick}
+            deleteKeyCode={['Delete', 'Backspace']}
+            fitView
           >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              className="h-5 w-5"
-              viewBox="0 0 20 20"
-              fill="currentColor"
-            >
-              <path
-                fillRule="evenodd"
-                d="M9.707 16.707a1 1 0 01-1.414 0l-6-6a1 1 0 010-1.414l6-6a1 1 0 011.414 1.414L5.414 9H17a1 1 0 110 2H5.414l4.293 4.293a1 1 0 010 1.414z"
-                clipRule="evenodd"
-              />
-            </svg>
-          </button>
-          <h1 className="text-lg font-semibold text-zinc-900 dark:text-zinc-50">
-            {projectName}
-          </h1>
-          {isDirty && (
-            <span className="text-sm text-zinc-500 dark:text-zinc-400">
-              (unsaved changes)
-            </span>
+            <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
+            <Controls position="bottom-right" />
+          </ReactFlow>
+          <RemoteCursors cursors={remoteCursors} />
+          {showHistory && (
+            <ActivityHistorySidebar
+              projectId={projectId}
+              onClose={() => setShowHistory(false)}
+              onSelectEntity={handleHistorySelectEntity}
+              onRevert={handleRevertEntry}
+            />
           )}
         </div>
-      </header>
-
-      <Toolbar
-        onAddDialogue={handleAddDialogue}
-        onAddChoice={handleAddChoice}
-        onAddVariable={handleAddVariable}
-        onSave={handleSave}
-        onExport={handleExport}
-        onExportRenpy={handleExportRenpy}
-        onImport={handleImport}
-        isSaving={isSaving}
-      />
-      <div className="flex-1">
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={nodeTypes}
-          edgeTypes={edgeTypes}
-          onNodesChange={onNodesChange}
-          onEdgesChange={onEdgesChange}
-          onEdgesDelete={onEdgesDelete}
-          onConnect={onConnect}
-          onPaneContextMenu={onPaneContextMenu}
-          onNodeContextMenu={onNodeContextMenu}
-          onEdgeContextMenu={onEdgeContextMenu}
-          onEdgeDoubleClick={onEdgeDoubleClick}
-          deleteKeyCode={['Delete', 'Backspace']}
-          fitView
-        >
-          <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
-          <Controls position="bottom-right" />
-        </ReactFlow>
+        {contextMenu && (
+          <ContextMenu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            type={contextMenu.type}
+            onClose={closeContextMenu}
+            onAddDialogue={() => handleAddNodeAtPosition('dialogue')}
+            onAddChoice={() => handleAddNodeAtPosition('choice')}
+            onAddVariable={() => handleAddNodeAtPosition('variable')}
+            onDelete={
+              contextMenu.type === 'node' ? handleDeleteNode : handleDeleteEdge
+            }
+            onAddCondition={handleAddCondition}
+          />
+        )}
+        {showSettings && (
+          <ProjectSettingsModal
+            projectId={projectId}
+            characters={characters}
+            variables={variables}
+            onCharactersChange={setCharacters}
+            onVariablesChange={setVariables}
+            onClose={() => setShowSettings(false)}
+            getCharacterUsageCount={getCharacterUsageCount}
+            getVariableUsageCount={getVariableUsageCount}
+          />
+        )}
+        {showShare && (
+          <ShareModal
+            projectId={projectId}
+            isOwner={isOwner}
+            onClose={() => setShowShare(false)}
+          />
+        )}
+        {selectedEdge && (
+          <ConditionEditor
+            edgeId={selectedEdge.id}
+            condition={selectedEdge.data?.condition}
+            onChange={handleConditionChange}
+            onClose={() => setSelectedEdgeId(null)}
+          />
+        )}
+        {validationIssues && (
+          <ExportValidationModal
+            issues={validationIssues}
+            onExportAnyway={handleExportAnyway}
+            onCancel={handleExportCancel}
+          />
+        )}
+        {toastMessage && (
+          <Toast
+            message={toastMessage}
+            type="success"
+            onClose={() => setToastMessage(null)}
+          />
+        )}
+        {collaborationNotifications.length > 0 && (
+          <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2">
+            {collaborationNotifications.map((notification) => (
+              <CollaborationToast
+                key={notification.id}
+                notification={notification}
+                onDismiss={handleDismissNotification}
+              />
+            ))}
+          </div>
+        )}
       </div>
-
-      {contextMenu && (
-        <ContextMenu
-          x={contextMenu.x}
-          y={contextMenu.y}
-          type={contextMenu.type}
-          onClose={closeContextMenu}
-          onAddDialogue={() => handleAddNodeAtPosition('dialogue')}
-          onAddChoice={() => handleAddNodeAtPosition('choice')}
-          onAddVariable={() => handleAddNodeAtPosition('variable')}
-          onDelete={
-            contextMenu.type === 'node' ? handleDeleteNode : handleDeleteEdge
-          }
-          onAddCondition={handleAddCondition}
-        />
-      )}
-
-      {conditionEditor && (
-        <ConditionEditor
-          edgeId={conditionEditor.edgeId}
-          condition={conditionEditor.condition}
-          onSave={handleSaveCondition}
-          onRemove={handleRemoveCondition}
-          onCancel={closeConditionEditor}
-        />
-      )}
-
-      {/* Draft restoration prompt */}
-      {draftState.showPrompt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div className="w-full max-w-md rounded-lg bg-white p-6 shadow-xl dark:bg-zinc-900">
-            <h2 className="mb-2 text-lg font-semibold text-zinc-900 dark:text-white">
-              Unsaved Draft Found
-            </h2>
-            <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
-              A local draft was found that differs from the saved version. Would
-              you like to restore it or discard it?
-            </p>
-            <div className="flex gap-3">
-              <button
-                onClick={handleRestoreDraft}
-                className="flex-1 rounded-md bg-blue-500 px-4 py-2 text-sm font-medium text-white hover:bg-blue-600"
-              >
-                Restore Draft
-              </button>
-              <button
-                onClick={handleDiscardDraft}
-                className="flex-1 rounded-md border border-zinc-300 bg-white px-4 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
-              >
-                Discard
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Import confirmation dialog */}
-      {importConfirmDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div className="w-full max-w-md rounded-lg bg-white p-6 shadow-xl dark:bg-zinc-900">
-            <h2 className="mb-2 text-lg font-semibold text-zinc-900 dark:text-white">
-              Unsaved Changes
-            </h2>
-            <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
-              You have unsaved changes. Importing a new file will discard your
-              current work. Are you sure you want to continue?
-            </p>
-            <div className="flex gap-3">
-              <button
-                onClick={handleConfirmImport}
-                className="flex-1 rounded-md bg-red-500 px-4 py-2 text-sm font-medium text-white hover:bg-red-600"
-              >
-                Discard &amp; Import
-              </button>
-              <button
-                onClick={handleCancelImport}
-                className="flex-1 rounded-md border border-zinc-300 bg-white px-4 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Navigation warning dialog */}
-      {showNavigationWarning && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div className="w-full max-w-md rounded-lg bg-white p-6 shadow-xl dark:bg-zinc-900">
-            <h2 className="mb-2 text-lg font-semibold text-zinc-900 dark:text-white">
-              Unsaved Changes
-            </h2>
-            <p className="mb-4 text-sm text-zinc-600 dark:text-zinc-400">
-              You have unsaved changes that will be lost if you leave this page.
-              Are you sure you want to leave?
-            </p>
-            <div className="flex gap-3">
-              <button
-                onClick={handleConfirmNavigation}
-                className="flex-1 rounded-md bg-red-500 px-4 py-2 text-sm font-medium text-white hover:bg-red-600"
-              >
-                Leave Page
-              </button>
-              <button
-                onClick={handleCancelNavigation}
-                className="flex-1 rounded-md border border-zinc-300 bg-white px-4 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
-              >
-                Stay
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Hidden file input for import */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".vnflow,.json"
-        onChange={handleFileSelect}
-        className="hidden"
-      />
-
-      {/* Toast notification */}
-      {toast && (
-        <Toast
-          message={toast.message}
-          type={toast.type}
-          onClose={() => setToast(null)}
-          action={toast.action}
-        />
-      )}
-    </div>
+    </EditorProvider>
   )
 }
 

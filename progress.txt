@@ -27,414 +27,188 @@
 - Reusable LoadingSpinner component in `src/components/LoadingSpinner.tsx` with size ('sm'|'md'|'lg') and optional message
 - Toast component supports an optional `action` prop: `{ label: string; onClick: () => void }` for retry/undo buttons
 - Settings page at `/dashboard/settings` reuses dashboard layout; re-auth via signInWithPassword before updateUser
+- Character/Variable types (`Character`, `Variable`) and extracted node data types (`DialogueNodeData`, `VariableNodeData`) are in `src/types/flowchart.ts`
+- `EditorContext` at `src/components/editor/EditorContext.tsx` provides shared state (characters, onAddCharacter) to all custom node components via React context
+- Use `useEditorContext()` in node components to access project-level characters and variables without prop drilling through React Flow node data
+- New JSONB fields (characters, variables) must be defaulted to `[]` when reading from DB in page.tsx to handle pre-existing data
+- Reusable `Combobox` component at `src/components/editor/Combobox.tsx` - use for all character/variable dropdowns. Props: items (ComboboxItem[]), value, onChange, placeholder, onAddNew
+- `ProjectSettingsModal` at `src/components/editor/ProjectSettingsModal.tsx` manages characters/variables. Receives state + callbacks from FlowchartEditor
+- Characters and variables state is managed in `FlowchartEditorInner` with `useState` hooks, passed down to the modal
+- For settings-style modals, use `max-w-2xl h-[80vh]` with overflow-y-auto content area and fixed header/tabs
+- `EditorContext` provides both characters (onAddCharacter) and variables (onAddVariable) to node components. Use `useEditorContext()` to access them.
+- In FlowchartEditor, `handleAddVariable` adds a variable *node* to the canvas; `handleAddVariableDefinition` creates a variable *definition* in project data. Avoid naming collisions between "add node" and "add definition" callbacks.
+- Edge interactions use `onEdgeClick` on ReactFlow component. ConditionEditor opens as a modal overlay since React Flow edges don't support inline panels.
+- `Condition.value` supports `number | string | boolean` — always check variable type before rendering value inputs for edge conditions.
+- `OptionConditionEditor` at `src/components/editor/OptionConditionEditor.tsx` handles choice option conditions. Same pattern as `ConditionEditor` but with simpler props (no edgeId).
+- `ChoiceOption` type includes optional `condition?: Condition`. When counting variable usage, check variable nodes + edge conditions + choice option conditions.
+- React Compiler lint forbids `setState` in effects and reading `useRef().current` during render. Use `useState(() => computeValue())` lazy initializer pattern for one-time initialization logic.
+- For detecting legacy data shape (pre-migration), pass a flag from the server component (page.tsx) to the client component, since only the server reads raw DB data.
+- Collaboration tables: `project_collaborators` (roles), `collaboration_sessions` (presence), `audit_trail` (history) — all with RLS scoped by project ownership or collaborator membership
+- RLS pattern for shared resources: check `projects.user_id = auth.uid()` OR `project_collaborators.user_id = auth.uid()` to cover both owners and collaborators
+- `RealtimeConnection` class at `src/lib/collaboration/realtime.ts` manages Supabase Realtime channel lifecycle (connect, heartbeat, reconnect, disconnect). Instantiate with (projectId, userId, callbacks).
+- FlowchartEditor receives `userId` prop from page.tsx server component for collaboration features
+- Toolbar accepts optional `connectionState` prop to show green/yellow/red connection indicator
+- `collaboration_sessions` table has UNIQUE(project_id, user_id) constraint to support upsert-based session management
+- Server actions for project-specific operations go in `src/app/editor/[projectId]/actions.ts` — use `'use server'` directive and return `{ success: boolean; error?: string }` pattern
+- Editor page.tsx supports both owner and collaborator access: first checks ownership, then falls back to `project_collaborators` lookup. Pass `isOwner` prop to client component.
+- `ShareModal` at `src/components/editor/ShareModal.tsx` manages collaborator invites/roles/removal via server actions. Only owners see invite form.
+- Dashboard shared projects use Supabase join query: `project_collaborators.select('role, projects(id, name, updated_at)')` to fetch projects shared with the user
+- `ProjectCard` supports optional `shared` and `sharedRole` props — when `shared=true`, hide edit/delete buttons and show role badge instead
+- `PresenceAvatars` at `src/components/editor/PresenceAvatars.tsx` renders connected collaborator avatars. Receives `PresenceUser[]` from `RealtimeConnection.onPresenceSync`.
+- `RealtimeConnection` constructor takes `(projectId, userId, displayName, callbacks)` — `displayName` is broadcast via Supabase Realtime presence tracking
+- User color for presence is derived from a hash of their userId, ensuring consistency across sessions. Use `getUserColor(userId)` pattern from PresenceAvatars.
+- `CRDTManager` at `src/lib/collaboration/crdt.ts` wraps a Yjs Y.Doc with Y.Map<string> for nodes and edges. Connects to Supabase Realtime channel for broadcasting updates.
+- CRDT sync pattern: local React Flow changes → `updateNodes`/`updateEdges` on CRDTManager → Yjs broadcasts to channel; remote broadcasts → Yjs applies update → callbacks set React Flow state. Use `isRemoteUpdateRef` to prevent echo loops.
+- For Supabase Realtime broadcast of binary data (Yjs updates), convert `Uint8Array` → `Array.from()` for JSON payload, and `new Uint8Array()` on receive.
+- For ephemeral real-time data (cursors, typing indicators), use Supabase Realtime broadcast (`channel.send({ type: 'broadcast', event, payload })`) + `.on('broadcast', { event }, callback)` — not persistence-backed
+- `RemoteCursors` at `src/components/editor/RemoteCursors.tsx` renders collaborator cursors on canvas. Uses `useViewport()` to transform flow→screen coordinates. Throttle broadcasts to 50ms via timestamp ref.
+- Supabase Realtime presence events: `sync` (full state), `join` (arrivals with `newPresences` array), `leave` (departures with `leftPresences` array). Filter `this.userId` to skip own events.
+- `CollaborationToast` at `src/components/editor/CollaborationToast.tsx` shows join/leave notifications (bottom-left, auto-dismiss 3s). Uses `getUserColor(userId)` for accent color dot.
+- Node lock indicators use `EditorContext` (`nodeLocks` Map, `onNodeFocus`, `onNodeBlur`). Each node component checks `nodeLocks.get(id)` for lock state and renders `NodeLockIndicator` + overlay if locked by another user.
+- For ephemeral lock state (node editing locks), broadcast via `node-lock` event with `{ nodeId, userId, displayName, lockedAt }`. Send `nodeId: null` to release.
+- `AuditTrailRecorder` at `src/lib/collaboration/auditTrail.ts` records node/edge changes to `audit_trail` table. Uses state diffing (previous vs current Maps), 1-second per-entity debounce, and fire-and-forget Supabase inserts. Only records local changes (guarded by `isRemoteUpdateRef` in FlowchartEditor).
+- `ActivityHistorySidebar` at `src/components/editor/ActivityHistorySidebar.tsx` displays audit trail entries in a right sidebar. Rendered inside the canvas `relative flex-1` container. Toggle via `showHistory` state in FlowchartEditor. Exports `AuditEntry` type for consumers.
+- To prevent double audit recording when programmatically changing nodes/edges (e.g., revert), set a ref guard (`isRevertingRef`) before `setNodes`/`setEdges` and clear it with `setTimeout(() => ..., 0)`. Check the guard in the CRDT sync effects before calling `auditRef.current.recordNodeChanges()`.
+- For async data fetching in components with React Compiler, use a pure fetch function returning `{ data, error, hasMore }` result object, then handle setState in the `.then()` callback with an abort/mount guard — never call setState-containing functions directly inside useEffect.
 
 ---
 
-## 2026-01-21 - US-001
-- What was implemented: Project scaffolding and configuration
+## 2026-01-23 - US-054
+- What was implemented: Character and Variable TypeScript types added to `src/types/flowchart.ts`
 - Files changed:
-  - package.json - project dependencies and scripts
-  - tsconfig.json - TypeScript configuration
-  - next.config.ts - Next.js configuration
-  - postcss.config.mjs - PostCSS with TailwindCSS
-  - eslint.config.mjs - ESLint configuration
-  - .env.example - environment variables template
-  - .gitignore - git ignore rules
-  - src/app/ - Next.js App Router pages
-  - src/components/.gitkeep - components directory placeholder
-  - src/lib/.gitkeep - lib directory placeholder
-  - src/types/.gitkeep - types directory placeholder
+  - `src/types/flowchart.ts` - Added `Character`, `Variable`, `DialogueNodeData`, `VariableNodeData` types; updated `FlowchartData`, `DialogueNode`, `VariableNode`, `Condition` types
+  - `src/app/editor/[projectId]/page.tsx` - Updated FlowchartData initialization to include `characters: []` and `variables: []` defaults
 - **Learnings for future iterations:**
-  - Next.js 16 uses `@tailwindcss/postcss` for TailwindCSS 4 integration
-  - Use --src-dir flag for create-next-app to put source in src/ folder
-  - npm package names can't have capital letters (use lowercase)
-  - .gitignore needs explicit exclusion for .env files, but include .env.example
+  - The node components (`DialogueNode.tsx`, `VariableNode.tsx`, `ChoiceNode.tsx`) define their own local data types that mirror the global types. When adding fields, both the global type and local component type may need updating in later stories.
+  - `flowchart_data` is a JSONB column in Supabase, so it comes as `any` type. Always provide defaults for new fields when reading from DB to handle existing data without those fields.
+  - The new `characterId` and `variableId` fields are optional alongside existing `speaker`/`variableName` fields to support migration from free-text to referenced-entity pattern.
 ---
 
-## 2026-01-21 - US-002
-- What was implemented: TypeScript types for flowchart data structures
+## 2026-01-23 - US-055
+- What was implemented: Database migration to update flowchart_data JSONB default to include `characters: []` and `variables: []`
 - Files changed:
-  - src/types/flowchart.ts - new file with all flowchart type definitions
-  - package.json - added typecheck script (tsc --noEmit)
+  - `supabase/migrations/20260123000000_add_characters_variables_to_flowchart_data.sql` - New migration that alters the default value for the flowchart_data column and documents the expected JSONB structure
 - **Learnings for future iterations:**
-  - Position is a helper type for {x, y} coordinates used by nodes
-  - FlowchartNode is a union type of DialogueNode | ChoiceNode | VariableNode
-  - ChoiceOption is a separate type to make options array cleaner
-  - All types use `export type` for TypeScript isolatedModules compatibility
+  - Since characters and variables are stored within the existing flowchart_data JSONB column (not as separate tables), schema changes are minimal - just updating the column default. The real data integrity is handled at the application layer.
+  - The app-side defaults in page.tsx (from US-054) already handle existing projects gracefully, so no data migration of existing rows is needed.
+  - For JSONB-embedded arrays, the pattern is: update the DB default for new rows + handle missing fields in app code for old rows.
 ---
 
-## 2026-01-21 - US-003
-- What was implemented: Supabase schema for users and projects
+## 2026-01-23 - US-065
+- What was implemented: Reusable searchable combobox component at `src/components/editor/Combobox.tsx`
 - Files changed:
-  - supabase/migrations/20260121000000_create_profiles_and_projects.sql - new file with all database schema
+  - `src/components/editor/Combobox.tsx` - New component with searchable dropdown, keyboard navigation, color swatches, badges, "Add new..." option, and auto-positioning
 - **Learnings for future iterations:**
-  - Supabase migrations are plain SQL files in supabase/migrations/ directory
-  - Migration filenames use timestamp prefix (YYYYMMDDHHMMSS_description.sql)
-  - RLS policies need separate policies for SELECT, INSERT, UPDATE, DELETE operations
-  - Admin check policy uses EXISTS subquery to check is_admin flag on profiles table
-  - projects table references profiles.id (not auth.users.id directly) for proper FK relationships
-  - flowchart_data column uses JSONB type with default empty structure
-  - Added auto-update trigger for updated_at timestamp on projects table
+  - The Combobox exports both the default component and the `ComboboxItem` type for consumers to use
+  - Props: `items` (ComboboxItem[]), `value` (string | undefined), `onChange` (id: string) => void, `placeholder` (string), `onAddNew` (() => void, optional)
+  - ComboboxItem shape: `{ id: string, label: string, color?: string, badge?: string }`
+  - The component uses neutral zinc colors for borders/backgrounds (not blue/green/orange) so it can be reused across different node types
+  - Dropdown auto-positions above or below based on available viewport space (200px threshold)
+  - Keyboard: ArrowDown/Up navigate, Enter selects, Escape closes
+  - The component is designed to be a drop-in replacement for text inputs in node components (same `w-full` and `text-sm` sizing)
 ---
 
-## 2026-01-21 - US-004
-- What was implemented: Supabase client configuration utilities
+## 2026-01-23 - US-056
+- What was implemented: Character management UI in the project settings modal
 - Files changed:
-  - src/lib/supabase/client.ts - browser client using createBrowserClient from @supabase/ssr
-  - src/lib/supabase/server.ts - server client for App Router with async cookies() API
-  - src/lib/supabase/middleware.ts - middleware helper with updateSession function
-  - src/lib/.gitkeep - removed (no longer needed)
+  - `src/components/editor/ProjectSettingsModal.tsx` - New modal component with Characters and Variables tabs; Characters tab has full CRUD (add, edit, delete with usage warnings), name uniqueness validation, color picker, inline forms
+  - `src/components/editor/Toolbar.tsx` - Added `onProjectSettings` prop and "Project Settings" button to the right side of the toolbar
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Added `characters` and `variables` state management, `showSettings` modal state, usage count helpers (`getCharacterUsageCount`, `getVariableUsageCount`), and ProjectSettingsModal rendering
 - **Learnings for future iterations:**
-  - @supabase/ssr package provides createBrowserClient and createServerClient functions
-  - Server client requires async cookies() from next/headers in Next.js 16
-  - Middleware client returns both user object and supabaseResponse for route protection
-  - Cookie handling uses getAll/setAll pattern for proper session management
-  - setAll in server.ts wrapped in try/catch to handle Server Component limitations
+  - The ProjectSettingsModal receives `onCharactersChange` and `onVariablesChange` callbacks that directly set state in FlowchartEditor. When save is implemented, it should read from this state.
+  - The Variables tab is a read-only placeholder in US-056; US-057 will implement the full CRUD for variables using the same patterns (inline forms, validation, delete warnings).
+  - Modal pattern: fixed inset-0 z-50 with backdrop click to close, max-w-2xl for settings modals (larger than max-w-md used for simple dialogs).
+  - Character usage count checks dialogue nodes for `data.characterId`; variable usage count checks both variable nodes and edge conditions.
+  - The `randomHexColor()` utility picks from a curated list of 12 vibrant colors for character defaults.
+  - No browser testing tools are available; manual verification is needed.
 ---
 
-## 2026-01-21 - US-005
-- What was implemented: Protected routes middleware for authentication
+## 2026-01-23 - US-057
+- What was implemented: Variable management UI with full CRUD in the project settings modal Variables tab
 - Files changed:
-  - middleware.ts - new file at project root for route protection
+  - `src/components/editor/ProjectSettingsModal.tsx` - Replaced placeholder VariablesTab with full implementation: add/edit/delete with inline forms, type dropdown (numeric/string/boolean), type-adaptive initial value input (number input for numeric, text for string, select for boolean), name uniqueness validation, delete warnings with usage count, colored type badges
 - **Learnings for future iterations:**
-  - Next.js middleware.ts must be at project root (not in src/)
-  - updateSession helper from lib/supabase/middleware.ts returns { user, supabaseResponse }
-  - Use startsWith() for route matching to handle nested routes (e.g., /editor/*)
-  - Matcher config excludes static files and images to avoid unnecessary middleware calls
-  - Clone nextUrl before modifying pathname for redirects
+  - The VariableForm uses a `handleTypeChange` helper that resets the initial value to the type's default when the type changes, preventing invalid state (e.g., "hello" as a numeric value)
+  - Initial values are stored as strings in form state and parsed to the correct type (number/string/boolean) on save via `parseInitialValue()`
+  - Type badges use distinct colors: blue for numeric, green for string, purple for boolean - making variable types instantly recognizable in the list
+  - The same form patterns from CharactersTab apply: inline form within the list for editing, appended form below the list for adding
+  - No browser testing tools are available; manual verification is needed.
 ---
 
-## 2026-01-21 - US-006
-- What was implemented: Login page with email/password authentication
+## 2026-01-23 - US-059
+- What was implemented: Variable node variable dropdown using Combobox component, replacing the free-text input
 - Files changed:
-  - src/app/login/page.tsx - new file with login form and Supabase auth
+  - `src/components/editor/nodes/VariableNode.tsx` - Replaced text input with Combobox for variable selection, added inline "Add new variable" form with name + type, added orange warning border for invalid references, filtered operation options (add/subtract only for numeric type)
+  - `src/components/editor/EditorContext.tsx` - Extended context to include `variables: Variable[]` and `onAddVariable` callback
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Added `handleAddVariableDefinition` callback and passed variables + onAddVariable through EditorContext
 - **Learnings for future iterations:**
-  - Auth pages use 'use client' directive since they need useState and form handling
-  - Use createClient() from lib/supabase/client.ts for browser-side auth operations
-  - supabase.auth.signInWithPassword returns { error } object for handling failures
-  - useRouter from next/navigation for programmatic redirects after auth
-  - Error state displayed in red alert box with dark mode support
-  - Loading state disables submit button and shows "Signing in..." text
-  - TailwindCSS dark mode uses dark: prefix (e.g., dark:bg-zinc-950)
+  - The existing `handleAddVariable` in FlowchartEditor adds a variable *node* to the canvas (toolbar action). The new `handleAddVariableDefinition` creates a variable *definition* in the project's data. Name carefully to avoid collisions.
+  - EditorContext is the shared context for node components to access project-level characters and variables. Extend it when new entity types need to be accessible from custom node components.
+  - The VariableNode follows the same pattern as DialogueNode for Combobox integration: items derived via useMemo, handleSelect sets both variableId and variableName, inline add form for quick creation, hasInvalidReference for warning state.
+  - Operations filtering uses `isNumeric` flag: if no variable is selected (undefined) or type is 'numeric', all operations are shown; otherwise only 'set' is available. When selecting a non-numeric variable, operation is auto-reset to 'set' if it was 'add' or 'subtract'.
+  - No browser testing tools are available; manual verification is needed.
 ---
 
-## 2026-01-21 - US-007
-- What was implemented: Sign up page for invite-only account setup
+## 2026-01-23 - US-060
+- What was implemented: Edge condition variable dropdown using Combobox component, replacing free-text input with a type-aware condition editor modal
 - Files changed:
-  - src/app/signup/page.tsx - new file with signup form and Supabase auth
+  - `src/types/flowchart.ts` - Updated `Condition.value` type from `number` to `number | string | boolean` to support all variable types
+  - `src/components/editor/ConditionEditor.tsx` - New component: modal-based condition editor with Combobox for variable selection, type-aware operator filtering, type-adaptive value inputs, inline "Add new variable" form, orange warning for invalid references, and "Remove condition" action
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Added `onEdgeClick` handler to open ConditionEditor, `handleConditionChange` to update edge condition data, `selectedEdgeId` state, and ConditionEditor rendering
 - **Learnings for future iterations:**
-  - Supabase invite tokens come via URL hash fragment (window.location.hash)
-  - Parse hash with URLSearchParams after removing leading '#'
-  - Check for type=invite or type=signup to detect invite flow
-  - Use setSession() with access_token and refresh_token to establish session from invite link
-  - For invited users, update password with updateUser() then create profile with upsert()
-  - Use upsert() instead of insert() for profiles to handle edge cases
-  - Validate password confirmation before submission (passwords match check)
-  - display_name defaults to email prefix (split('@')[0])
+  - Edge interactions in React Flow use `onEdgeClick` prop on the ReactFlow component (not on individual edges). The handler receives `(event: React.MouseEvent, edge: Edge)`.
+  - The ConditionEditor is rendered as a modal overlay (fixed z-50), not as part of the edge itself — since edges don't have built-in panel/popover support in React Flow.
+  - `Condition.value` was originally typed as just `number` but needed broadening to `number | string | boolean` to support string/boolean variables in conditions. This change didn't break existing code since the VariableNode's `value` field is a separate type.
+  - Operator filtering for non-numeric types: only `==` and `!=` are available for string/boolean variables. When switching from a numeric variable to a string/boolean, the operator auto-resets to `==` if it was a comparison operator.
+  - Value input adapts to type: number input for numeric, text input for string, boolean dropdown for boolean.
+  - The `selectedEdge` is derived via `useMemo` from `edges` state and `selectedEdgeId`, so it always reflects the latest condition data.
+  - No browser testing tools are available; manual verification is needed.
 ---
 
-## 2026-01-21 - US-008
-- What was implemented: Logout functionality component
+## 2026-01-23 - US-061
+- What was implemented: Choice option condition variable dropdown using OptionConditionEditor component with Combobox
 - Files changed:
-  - src/components/LogoutButton.tsx - new client component with signOut and redirect
-  - src/components/.gitkeep - removed (no longer needed)
+  - `src/types/flowchart.ts` - Added `condition?: Condition` to `ChoiceOption` type; moved `Condition` type definition before `ChoiceOption` for correct reference order
+  - `src/components/editor/OptionConditionEditor.tsx` - New component: modal-based condition editor for choice options with Combobox variable selection, type-aware operators, type-adaptive value inputs, inline "Add new variable" form, orange warning for invalid references
+  - `src/components/editor/nodes/ChoiceNode.tsx` - Added condition button per option (clipboard icon), condition summary text below options, OptionConditionEditor integration, EditorContext usage for variables, invalid reference detection with orange warning styling
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Extended `getVariableUsageCount` to also count variable references in choice option conditions
 - **Learnings for future iterations:**
-  - LogoutButton is a reusable component that will be used in the navbar (US-011)
-  - Component uses 'use client' directive for client-side auth operations
-  - Loading state prevents double-clicks during signOut
-  - Styled with neutral zinc colors to work as a secondary button in navbars
+  - The `OptionConditionEditor` follows the same pattern as `ConditionEditor` but with a simpler API: it doesn't need an edgeId since it works with a single option's condition via `onChange(condition | undefined)` callback
+  - The `ChoiceOption` type in `flowchart.ts` now references `Condition`, which required reordering type definitions (Condition must be defined before ChoiceOption)
+  - Each choice option shows a small clipboard icon button that turns blue when a condition is set, or orange when the referenced variable is invalid/deleted
+  - A condition summary line (e.g., "if score > 10") appears below each option label when a condition is active
+  - The `getVariableUsageCount` in FlowchartEditor now counts three sources: variable nodes, edge conditions, and choice option conditions
+  - No browser testing tools are available; manual verification is needed.
 ---
 
-## 2026-01-21 - US-009
-- What was implemented: Password reset - forgot password page
+## 2026-01-23 - US-062
+- What was implemented: Auto-migration of existing free-text speaker/variable values to character/variable definitions on project load
 - Files changed:
-  - src/app/forgot-password/page.tsx - new file with forgot password form and email reset
+  - `src/app/editor/[projectId]/page.tsx` - Added `needsMigration` flag that detects whether raw DB data has characters/variables arrays
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Added `computeMigration()` helper function and `needsMigration` prop; migration result initializes state directly via lazy `useState` to avoid React Compiler lint issues
+  - `src/components/editor/nodes/DialogueNode.tsx` - Included pre-existing US-058 changes (speaker dropdown with Combobox) that were not previously committed
 - **Learnings for future iterations:**
-  - resetPasswordForEmail requires redirectTo option to specify where user lands after clicking reset link
-  - Use `window.location.origin` to get the current site URL for redirectTo
-  - Page shows different UI after success (conditional rendering with success state)
-  - Use &apos; for apostrophe in JSX to avoid HTML entity issues
-  - Follow same styling pattern as login page for consistency across auth pages
+  - React Compiler lint (`react-hooks/set-state-in-effect`) forbids calling `setState` synchronously within `useEffect`. For one-time initialization logic, compute the result and use it directly in state initializers instead.
+  - React Compiler lint (`react-hooks/refs`) forbids reading `useRef().current` during render. Use `useState(() => ...)` lazy initializer pattern instead of `useRef` for values computed once at mount.
+  - The migration detection relies on `rawData.characters` being `undefined` (old projects) vs `[]` (migrated projects). The `page.tsx` server component passes `needsMigration` flag to the client component since only the server has access to the raw DB shape.
+  - `computeMigration` is a pure function called outside the component render cycle (via lazy useState). It uses `nanoid()` for IDs, so it must only be called once — lazy `useState` ensures this.
+  - The toast message for migration is set as initial state, so it shows immediately on first render without needing an effect.
+  - No browser testing tools are available; manual verification is needed.
 ---
 
-## 2026-01-21 - US-010
-- What was implemented: Password reset - set new password page
+## 2026-01-23 - US-063
+- What was implemented: Import characters/variables from another project via modal in project settings
 - Files changed:
-  - src/app/reset-password/page.tsx - new file with password reset form
-  - src/app/login/page.tsx - updated to show success message from password reset
+  - `src/components/editor/ImportFromProjectModal.tsx` - New component: project list modal with checkbox selection for characters or variables, duplicate-by-name skipping with warnings, select all/none controls
+  - `src/components/editor/ProjectSettingsModal.tsx` - Added `projectId` prop, `ImportFromProjectModal` integration, and "Import from project" buttons in both Characters and Variables tabs
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Passed `projectId` through to `ProjectSettingsModal`
 - **Learnings for future iterations:**
-  - Supabase recovery tokens come via URL hash fragment with type=recovery
-  - Use setSession() with access_token and refresh_token from hash to establish recovery session
-  - Show loading state while verifying token validity (tokenValid === null)
-  - Show error state with link to request new reset if token is invalid
-  - After password update, sign out the user and redirect to login with success message
-  - Use query param (message=password_reset_success) to pass success state between pages
-  - Login page uses useSearchParams to read and display success messages
-  - Success messages styled with green background (bg-green-50)
----
-
-## 2026-01-21 - US-011
-- What was implemented: Dashboard layout with navbar component
-- Files changed:
-  - src/app/dashboard/layout.tsx - new file with dashboard layout wrapper
-  - src/components/Navbar.tsx - new reusable navbar component
-- **Learnings for future iterations:**
-  - Dashboard layout is a server component that fetches user data via createClient() from lib/supabase/server.ts
-  - Navbar accepts userEmail prop to display current user
-  - Layout wraps children with consistent max-w-7xl container and padding
-  - Navbar uses Link component to allow clicking app title to go back to dashboard
-  - Navbar has border-b styling with dark mode support for visual separation
-  - Use gap-4 for spacing between navbar items (user email and logout button)
----
-
-## 2026-01-21 - US-012
-- What was implemented: Dashboard page listing user projects
-- Files changed:
-  - src/app/dashboard/page.tsx - new file with project listing, cards, and empty state
-- **Learnings for future iterations:**
-  - Dashboard page is a server component that fetches projects directly from Supabase
-  - Use .eq('user_id', user.id) for RLS-backed queries (though RLS also enforces this)
-  - Order by updated_at descending to show most recent projects first
-  - formatDate() helper with toLocaleDateString for human-readable dates
-  - Project cards use Link component for navigation to /editor/[projectId]
-  - Empty state uses dashed border (border-dashed) with centered content and icon
-  - Hover effects on cards: border-blue-300, shadow-md, and text color change on title
-  - Error state displayed if Supabase query fails
----
-
-## 2026-01-21 - US-013
-- What was implemented: Create new project functionality
-- Files changed:
-  - src/components/NewProjectButton.tsx - new client component with modal dialog
-  - src/app/dashboard/page.tsx - added NewProjectButton to header area
-  - src/app/signup/page.tsx - fixed lint error (setState in effect) by initializing email from searchParams
-- **Learnings for future iterations:**
-  - Modal dialogs use fixed positioning with backdrop (bg-black/50) for overlay effect
-  - Form submission uses Supabase insert with .select('id').single() to get the new record ID
-  - Initialize flowchart_data with { nodes: [], edges: [] } for new projects
-  - router.push() for programmatic navigation after successful creation
-  - autoFocus on input for better UX when modal opens
-  - Prevent modal close while loading (check isLoading before calling handleClose)
-  - ESLint rule react-hooks/set-state-in-effect warns against synchronous setState in useEffect
-  - Initialize state from searchParams directly in useState() instead of setting in useEffect
----
-
-## 2026-01-21 - US-014
-- What was implemented: Delete project functionality with confirmation dialog and toast
-- Files changed:
-  - src/components/ProjectCard.tsx - new client component replacing Link, with delete button and confirmation dialog
-  - src/components/ProjectList.tsx - new wrapper component to manage project list state and toast notifications
-  - src/components/Toast.tsx - new reusable toast notification component
-  - src/app/dashboard/page.tsx - updated to use ProjectList instead of inline rendering
-- **Learnings for future iterations:**
-  - To enable client-side state updates (like removing items), extract list rendering from server components into client components
-  - ProjectList accepts initialProjects from server and manages state locally for immediate UI updates
-  - Use onDelete callback pattern to propagate deletion events from child (ProjectCard) to parent (ProjectList)
-  - Delete button uses e.stopPropagation() to prevent card click navigation when clicking delete
-  - Confirmation dialogs should disable close/cancel while action is in progress (isDeleting check)
-  - Toast component uses useCallback for handlers and auto-dismiss with setTimeout
-  - Toast animations can use TailwindCSS animate-in utilities (fade-in, slide-in-from-bottom-4)
-  - Delete icon appears on hover using group-hover:opacity-100 with parent group class
----
-
-## 2026-01-21 - US-015
-- What was implemented: Rename project functionality
-- Files changed:
-  - src/components/ProjectCard.tsx - added rename button, modal dialog, and Supabase update logic
-  - src/components/ProjectList.tsx - added handleRename callback and toast notification
-- **Learnings for future iterations:**
-  - Multiple action buttons on a card can be grouped in a flex container with gap-1
-  - Rename modal follows same pattern as delete dialog: fixed positioning, backdrop, form
-  - Use onKeyDown to handle Enter key for quick form submission
-  - Reset form state (newName, error) when opening modal to handle edge cases
-  - Check if name is unchanged before making API call to avoid unnecessary requests
-  - Trim whitespace from input value before validation and submission
-  - handleRename callback updates project name in state using map() to preserve list order
----
-
-## 2026-01-21 - US-016
-- What was implemented: Admin invite user functionality
-- Files changed:
-  - src/app/admin/invite/page.tsx - new admin-only page with access check (redirects non-admins)
-  - src/app/admin/invite/InviteForm.tsx - client component with invite form and state management
-  - src/app/admin/invite/actions.ts - server action using service role key to call inviteUserByEmail
-  - src/components/Navbar.tsx - added isAdmin prop and "Invite User" link (visible only to admins)
-  - src/app/dashboard/layout.tsx - fetches profile.is_admin and passes it to Navbar
-  - .env.example - added SUPABASE_SERVICE_ROLE_KEY and NEXT_PUBLIC_SITE_URL
-- **Learnings for future iterations:**
-  - Admin operations require SUPABASE_SERVICE_ROLE_KEY (server-side only, not NEXT_PUBLIC_*)
-  - Use createClient from @supabase/supabase-js directly for admin client (not @supabase/ssr)
-  - Admin client needs auth config: { autoRefreshToken: false, persistSession: false }
-  - inviteUserByEmail requires redirectTo option for the signup link in email
-  - Server actions ('use server') can access private env vars safely
-  - Admin check should happen both in server component (redirect) and server action (double check)
-  - Admin page uses its own layout (not dashboard layout) to have custom styling
----
-
-## 2026-01-21 - US-017
-- What was implemented: Editor page with React Flow canvas
-- Files changed:
-  - package.json - added reactflow dependency
-  - src/app/editor/[projectId]/page.tsx - new server component that fetches project from Supabase, handles auth/not found, renders header with back link
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - new client component with React Flow canvas, Background component, type converters for nodes/edges
-  - src/app/editor/[projectId]/loading.tsx - new loading state component with spinner
-- **Learnings for future iterations:**
-  - React Flow requires 'use client' directive since it uses browser APIs
-  - Import 'reactflow/dist/style.css' for default React Flow styling
-  - Use useNodesState and useEdgesState hooks for managing nodes/edges state
-  - Convert app types (FlowchartNode, FlowchartEdge) to React Flow types with helper functions
-  - Next.js dynamic route params come as Promise in App Router 16+ (need to await params)
-  - Use notFound() from next/navigation for 404 responses
-  - React Flow canvas needs parent container with explicit height (h-full, h-screen)
-  - Background component accepts variant (Dots, Lines, Cross) and gap/size props
-  - Loading page (loading.tsx) provides automatic loading UI for async server components
----
-
-## 2026-01-21 - US-018
-- What was implemented: Canvas pan and zoom controls
-- Files changed:
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - added Controls import and component
-- **Learnings for future iterations:**
-  - React Flow Controls component provides zoom +/-, fitView, and lock buttons out of the box
-  - Use position="bottom-right" prop to position controls in bottom-right corner
-  - Pan (click-and-drag) and zoom (mouse wheel) are React Flow defaults, no extra config needed
----
-
-## 2026-01-21 - US-019
-- What was implemented: Editor toolbar with add/save/export/import buttons
-- Files changed:
-  - src/components/editor/Toolbar.tsx - new toolbar component with styled buttons
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - integrated toolbar with placeholder handlers
-- **Learnings for future iterations:**
-  - Toolbar component accepts callback props for actions (onAddDialogue, onSave, etc.)
-  - Node type buttons use color coding: blue (Dialogue), green (Choice), orange (Variable)
-  - Action buttons (Save, Export, Import) use neutral bordered styling
-  - FlowchartEditor now uses flex-col layout to stack toolbar above canvas
-  - Placeholder handlers with TODO comments help track future implementation work
----
-
-## 2026-01-21 - US-020
-- What was implemented: Custom DialogueNode component for displaying/editing character dialogue
-- Files changed:
-  - src/components/editor/nodes/DialogueNode.tsx - new custom node component with editable speaker and text fields
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - registered DialogueNode as custom node type
-- **Learnings for future iterations:**
-  - Custom React Flow nodes use NodeProps<T> for typing, where T is the data shape
-  - Use useReactFlow() hook to get setNodes for updating node data from within the node component
-  - Handle components need Position enum (Position.Top, Position.Bottom) for positioning
-  - Custom handles can be styled with className and TailwindCSS, use ! prefix to override defaults (e.g., !h-3, !w-3)
-  - Node types must be registered in a nodeTypes object and passed to ReactFlow component
-  - Memoize nodeTypes with useMemo to prevent unnecessary re-renders
-  - Custom node components go in src/components/editor/nodes/ directory
----
-
-## 2026-01-21 - US-021
-- What was implemented: Add dialogue node from toolbar functionality
-- Files changed:
-  - package.json - added nanoid dependency for unique ID generation
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - implemented handleAddDialogue to create new dialogue nodes at viewport center
-- **Learnings for future iterations:**
-  - useReactFlow() hook requires ReactFlowProvider wrapper, so split component into inner component and outer wrapper
-  - getViewport() returns { x, y, zoom } representing the current pan/zoom state
-  - Calculate viewport center: centerX = (-viewport.x + halfWidth) / viewport.zoom
-  - nanoid v5+ generates unique IDs synchronously with no dependencies
-  - Node creation pattern: create Node object with { id, type, position, data }, then add to state via setNodes
-  - React Flow nodes are draggable by default, no extra configuration needed
----
-
-## 2026-01-21 - US-022
-- What was implemented: Custom ChoiceNode component for displaying branching decisions
-- Files changed:
-  - src/components/editor/nodes/ChoiceNode.tsx - new custom node component with green styling, editable prompt, and dynamic option handles
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - registered ChoiceNode as custom node type
-- **Learnings for future iterations:**
-  - ChoiceNode follows same pattern as DialogueNode: NodeProps<T> typing, useReactFlow() for updates
-  - Dynamic handles positioned using style={{ left: `${((index + 1) / (options.length + 1)) * 100}%` }} for even spacing
-  - Handle id format for options: 'option-0', 'option-1', etc. (matching the index)
-  - Each option needs a unique id (string) and label (string) per the ChoiceOption type
-  - updateOptionLabel callback pattern: find option by id, map over options array to update matching one
----
-
-## 2026-01-21 - US-023
-- What was implemented: Add choice node from toolbar functionality
-- Files changed:
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - implemented handleAddChoice to create new choice nodes at viewport center
-- **Learnings for future iterations:**
-  - handleAddChoice follows same pattern as handleAddDialogue: get viewport center, create node with nanoid, add to state
-  - Choice nodes must be initialized with 2 options (each with unique id via nanoid and empty label)
-  - Node data structure for choice: { prompt: '', options: [{ id, label }, { id, label }] }
-  - React Flow nodes are draggable by default after being added to state
----
-
-## 2026-01-21 - US-024
-- What was implemented: Add/remove choice options functionality (2-6 options supported)
-- Files changed:
-  - src/components/editor/nodes/ChoiceNode.tsx - added addOption and removeOption callbacks, '+' button to add options, 'x' button per option to remove
-- **Learnings for future iterations:**
-  - Define MIN_OPTIONS and MAX_OPTIONS constants for clear limits
-  - Use disabled prop on buttons to enforce min/max constraints with appropriate styling (opacity-30, cursor-not-allowed)
-  - Remove button uses × character for simple cross icon
-  - Add button styled with border-dashed for visual distinction from action buttons
-  - Handles update dynamically via React Flow re-render when options array changes
----
-
-## 2026-01-21 - US-025
-- What was implemented: Custom VariableNode component for setting/modifying story variables
-- Files changed:
-  - src/components/editor/nodes/VariableNode.tsx - new custom node component with orange styling, editable variable name, operation dropdown, and numeric value input
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - imported and registered VariableNode in nodeTypes
-- **Learnings for future iterations:**
-  - VariableNode follows same pattern as DialogueNode: NodeProps<T> typing, useReactFlow() for updates
-  - Use parseFloat() with fallback to 0 for number input handling: `parseFloat(e.target.value) || 0`
-  - Operation dropdown uses select element with options for 'set', 'add', 'subtract'
-  - Type assertion needed for select value: `e.target.value as 'set' | 'add' | 'subtract'`
-  - Use `??` (nullish coalescing) for number defaults instead of `||` to allow 0 values: `data.value ?? 0`
----
-
-## 2026-01-21 - US-026
-- What was implemented: Add variable node from toolbar functionality
-- Files changed:
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - implemented handleAddVariable to create new variable nodes at viewport center
-- **Learnings for future iterations:**
-  - handleAddVariable follows same pattern as handleAddDialogue and handleAddChoice: get viewport center, create node with nanoid, add to state
-  - Variable nodes initialized with { variableName: '', operation: 'set', value: 0 }
-  - All add node handlers share the same pattern and use the getViewportCenter helper
----
-
-## 2026-01-21 - US-027
-- What was implemented: Connect nodes with edges including arrow markers and smooth styling
-- Files changed:
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - added MarkerType import, updated onConnect to create edges with smoothstep type and arrow markers, updated toReactFlowEdges to apply same styling to loaded edges
-- **Learnings for future iterations:**
-  - Use `type: 'smoothstep'` for cleaner edge curves instead of default bezier
-  - Use `markerEnd: { type: MarkerType.ArrowClosed }` to add directional arrows to edges
-  - Connection type has nullable source/target, but Edge requires non-null strings - guard with early return
-  - Apply consistent edge styling in both onConnect (new edges) and toReactFlowEdges (loaded edges)
-  - Generate unique edge IDs with nanoid in onConnect callback
----
-
-## 2026-01-21 - US-028
-- What was implemented: Select and delete nodes functionality
-- Files changed:
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - added deleteKeyCode prop to enable Delete/Backspace key deletion
-- **Learnings for future iterations:**
-  - React Flow has built-in node selection via clicking - no extra configuration needed
-  - Use `deleteKeyCode={['Delete', 'Backspace']}` prop to enable keyboard deletion
-  - React Flow automatically removes connected edges when a node is deleted (no manual cleanup needed)
-  - The useNodesState/useEdgesState hooks with onNodesChange/onEdgesChange handle all deletion state updates
-  - No explicit onNodesDelete callback is needed - the onNodesChange handler covers deletion events
----
-
-## 2026-01-21 - US-029
-- What was implemented: Select and delete edges functionality
-- Files changed:
-  - src/app/editor/[projectId]/FlowchartEditor.tsx - added onEdgesDelete callback
-- **Learnings for future iterations:**
-  - React Flow 11 edges are clickable and selectable by default (interactionWidth renders invisible interaction area)
-  - The `deleteKeyCode` prop works for both nodes and edges - same configuration covers both
-  - onEdgesDelete is optional if you just need state management (onEdgesChange handles removal events)
-  - onEdgesDelete is useful for additional logic like logging, dirty state tracking, or undo/redo
-  - Edge selection shows visual highlight via React Flow's built-in styling
+  - The `ImportFromProjectModal` uses `z-[60]` to layer above the `ProjectSettingsModal` (which uses `z-50`), since it's rendered as a child of that modal
+  - Imported characters/variables get new IDs via `nanoid()` to avoid ID collisions between projects. The original colors, types, and initial values are preserved.
+  - Duplicate detection is case-insensitive by name. Duplicates are skipped (not overwritten) with a warning message shown to the user.
+  - The `LoadingSpinner` component mentioned in Codebase Patterns doesn't exist; used inline text loading indicators instead.
+  - Supabase client-side fetching from `createClient()` (browser) automatically scopes by the logged-in user's RLS policies, so fetching other projects just uses `.neq('id', currentProjectId)` and RLS handles ownership filtering.
+  - No browser testing tools are available; manual verification is needed.
 ---
 
 ## 2026-01-22 - US-030
@@ -631,4 +405,103 @@
   - Modal uses fixed positioning with z-50 to overlay above page content
   - After successful password update, sign out the user and redirect to login with success message (same as reset-password page)
   - The modal coexists with the existing /reset-password page - both handle recovery tokens but in different UX patterns
+---
+
+## 2026-01-23 - US-047
+- What was implemented: Live cursor positions on canvas showing collaborators' mouse positions in real-time
+- Files changed:
+  - `src/lib/collaboration/realtime.ts` - Added `CursorPosition`, `RemoteCursor` types, `onCursorUpdate` callback to `RealtimeCallbacks`, broadcast listener for 'cursor' events, and `broadcastCursor()` method
+  - `src/components/editor/RemoteCursors.tsx` - New component: renders colored arrow cursors with user name labels, smooth position interpolation via CSS transition, 5-second fade-out for inactive cursors, flow-to-screen coordinate transformation using React Flow viewport
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Added `remoteCursors` state, `cursorThrottleRef` for 50ms throttling, `handleMouseMove` that converts screen→flow coordinates and broadcasts via RealtimeConnection, cleanup of cursors for disconnected users, rendering of RemoteCursors overlay
+  - `src/app/editor/[projectId]/page.tsx` - Fixed broken JSX structure (malformed HTML nesting and dead code after return)
+- **Learnings for future iterations:**
+  - `screenToFlowPosition` from `useReactFlow()` converts screen-relative mouse coordinates to flow coordinates; for the reverse (rendering cursors), multiply by viewport.zoom and add viewport offset
+  - Cursor broadcast uses Supabase Realtime broadcast (not presence) for efficiency: `channel.send({ type: 'broadcast', event: 'cursor', payload })`. Broadcast is fire-and-forget (no persistence).
+  - React Compiler lint treats `Date.now()` as an impure function call — use `useState(() => Date.now())` lazy initializer pattern instead of `useState(Date.now())`
+  - Throttling mouse events uses a ref storing the last broadcast timestamp (`cursorThrottleRef`), checked at the start of the handler before computing flow position
+  - Remote cursors are removed when their user disconnects (filtered by `presenceUsers` list changes)
+  - CSS `transition: transform 80ms linear` provides smooth interpolation between position updates without needing requestAnimationFrame
+  - The `page.tsx` had a corrupted structure with unclosed tags and dead code — likely from a failed merge. Fixed by restructuring the error/not-found case into a proper early return
+  - No browser testing tools are available; manual verification is needed.
+---
+
+## 2026-01-23 - US-050
+- What was implemented: Join/leave toast notifications when collaborators connect or disconnect from the editing session
+- Files changed:
+  - `src/lib/collaboration/realtime.ts` - Added `onPresenceJoin` and `onPresenceLeave` callbacks to `RealtimeCallbacks` type; added Supabase Realtime `presence.join` and `presence.leave` event listeners that filter out own user and invoke callbacks
+  - `src/components/editor/CollaborationToast.tsx` - New component: renders a compact toast notification with user's presence color dot, "[Name] joined" or "[Name] left" message, auto-dismisses after 3 seconds
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Added `getUserColor` helper (same hash logic as PresenceAvatars), `collaborationNotifications` state, `onPresenceJoin`/`onPresenceLeave` handlers on RealtimeConnection, `handleDismissNotification` callback, and rendering of CollaborationToast list in bottom-left corner
+- **Learnings for future iterations:**
+  - Supabase Realtime presence has three event types: `sync` (full state), `join` (new arrivals), and `leave` (departures). Each provides an array of presences (`newPresences`/`leftPresences`). Use all three for different purposes.
+  - The `join` event fires for each newly tracked presence. It includes the presence payload (userId, displayName) that was passed to `channel.track()`.
+  - Collaboration notifications are positioned `bottom-left` (`left-4`) to avoid overlapping with the existing Toast component which is `bottom-right` (`right-4`).
+  - The `getUserColor` function is duplicated from PresenceAvatars to avoid circular imports. Both use the same hash-to-color-index algorithm with the same RANDOM_COLORS palette for consistency.
+  - No browser testing tools are available; manual verification is needed.
+---
+
+## 2026-01-24 - US-049
+- What was implemented: Node editing lock indicators that show when another collaborator is editing a node
+- Files changed:
+  - `src/lib/collaboration/realtime.ts` - Added `NodeLock` type, `onNodeLockUpdate` callback to `RealtimeCallbacks`, `node-lock` broadcast listener, and `broadcastNodeLock()` method
+  - `src/components/editor/NodeLockIndicator.tsx` - New component: renders a colored border and name label overlay on locked nodes
+  - `src/components/editor/EditorContext.tsx` - Extended context with `NodeLockInfo` type, `nodeLocks` (Map), `onNodeFocus`, and `onNodeBlur` callbacks
+  - `src/components/editor/nodes/DialogueNode.tsx` - Added lock detection, `NodeLockIndicator` rendering, "Being edited by [name]" overlay, `onFocus`/`onBlur` handlers
+  - `src/components/editor/nodes/VariableNode.tsx` - Same lock indicator pattern as DialogueNode
+  - `src/components/editor/nodes/ChoiceNode.tsx` - Same lock indicator pattern as DialogueNode
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Added `nodeLocks` state (Map<string, NodeLockInfo>), `localLockRef` for tracking own lock, `handleNodeFocus`/`handleNodeBlur` callbacks, `onNodeLockUpdate` handler in RealtimeConnection, lock expiry timer (60s check every 5s), lock cleanup on user leave and component unmount, extended `editorContextValue` with lock state
+- **Learnings for future iterations:**
+  - Node lock uses Supabase Realtime broadcast (like cursors) — ephemeral, not persisted to DB. Event name: `node-lock`.
+  - Lock broadcasting uses `nodeId: string | null` pattern: non-null to acquire lock, `null` to release. The receiving side maps userId to their current lock.
+  - Lock expiry uses a 60-second timeout checked every 5 seconds via `setInterval`. The `lockedAt` timestamp is broadcast with the lock payload.
+  - Each node component accesses lock state via `EditorContext` (`nodeLocks` Map). The `NodeLockInfo` type extends `NodeLock` with a `color` field derived from `getUserColor()`.
+  - `onFocus`/`onBlur` on the node container div fires when any child input gains/loses focus (focus event bubbles), which naturally maps to "user is editing this node".
+  - Lock release on disconnect: broadcast `null` lock before calling `connection.disconnect()` in the cleanup return of the mount effect.
+  - Locks from disconnected users are cleaned up in the same effect that removes cursors (filtered by `presenceUsers` list).
+  - No browser testing tools are available; manual verification is needed.
+---
+
+## 2026-01-24 - US-051
+- What was implemented: Audit trail recording that writes all node/edge add/update/delete operations to the `audit_trail` table with debouncing and fire-and-forget semantics
+- Files changed:
+  - `src/lib/collaboration/auditTrail.ts` - New `AuditTrailRecorder` class: tracks previous node/edge state, diffs against current state to detect add/update/delete operations, debounces writes per entity (1 second), merges rapid sequential actions (e.g., add+update=add, add+delete=no-op), fire-and-forget Supabase inserts with error logging, flush on destroy
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Added `auditRef` (AuditTrailRecorder), initialized in mount effect alongside CRDT manager, records node/edge changes in the CRDT sync effects (only for local changes, skipped for remote updates), destroyed on unmount
+- **Learnings for future iterations:**
+  - The audit recorder piggybacks on the same CRDT sync effects that already compute `nodesForCRDT`/`edgesForCRDT` — this avoids duplicating the React Flow → FlowchartNode/Edge conversion.
+  - The `isRemoteUpdateRef` guard in the sync effects ensures audit entries are only created for local user actions, not for changes received from other collaborators (those users' own recorders will handle their audit entries).
+  - Debouncing per entity (1 second) prevents rapid edits (e.g., typing in a text field) from flooding the audit table. The merge logic handles transient states (add+delete within 1s = skip).
+  - The `destroy()` method flushes pending entries synchronously on unmount, ensuring in-flight edits aren't lost when navigating away.
+  - Supabase `.insert().then()` pattern provides fire-and-forget writes with error logging — the async operation doesn't block the editing flow.
+  - No browser testing needed — this is a developer/infrastructure story with no UI changes.
+---
+
+## 2026-01-24 - US-052
+- What was implemented: Activity history sidebar that displays audit trail entries, grouped by time period, with entity selection on click
+- Files changed:
+  - `src/components/editor/ActivityHistorySidebar.tsx` - New component: right sidebar panel showing chronological audit trail entries, grouped by Today/Yesterday/Earlier, with user color accents, entity descriptions, paginated loading (20 per page), and click-to-select entity on canvas
+  - `src/components/editor/Toolbar.tsx` - Added `onHistory` prop and "History" button in the right toolbar section
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Added `showHistory` state, `handleHistorySelectEntity` callback (selects nodes/edges on canvas), `ActivityHistorySidebar` import and rendering inside the canvas area, `onHistory` toggle prop on Toolbar
+- **Learnings for future iterations:**
+  - React Compiler lint (`react-hooks/set-state-in-effect`) treats any function that calls setState as problematic when invoked inside useEffect — even if the setState is in an async `.then()` callback. To avoid this, extract data fetching into a pure function that returns a result object, then handle setState only in the `.then()` callback after checking a mounted/aborted guard.
+  - For right sidebar panels overlaying the canvas, use `absolute right-0 top-0 z-40 h-full w-80` inside the `relative flex-1` canvas container. This keeps the sidebar within the canvas area without affecting the toolbar.
+  - The `audit_trail` table has an index on `(project_id, created_at DESC)` which makes paginated queries efficient. Use `.range(offset, offset + PAGE_SIZE - 1)` for Supabase pagination.
+  - Entity descriptions are derived from `new_state` (for adds/updates) or `previous_state` (for deletes). The state contains the full node/edge data including `type`, `data.speaker`, `data.question`, `data.variableName`.
+  - Deleted entities (`action_type.endsWith('_delete')`) cannot be selected on canvas since they no longer exist — render those entries as disabled (no click handler, reduced opacity).
+  - No browser testing tools are available; manual verification is needed.
+---
+
+## 2026-01-24 - US-053
+- What was implemented: Revert changes from audit trail — each history entry has a Revert button, confirmation dialog with before/after preview, and revert logic that reverses node/edge add/update/delete operations
+- Files changed:
+  - `src/components/editor/RevertConfirmDialog.tsx` - New component: confirmation dialog showing action description, before/after state previews, with Cancel and Revert buttons
+  - `src/components/editor/ActivityHistorySidebar.tsx` - Added Revert button (shows on hover per entry), `revertEntry` state, `RevertConfirmDialog` rendering, exported `AuditEntry` type, added `onRevert` prop
+  - `src/app/editor/[projectId]/FlowchartEditor.tsx` - Added `handleRevertEntry` callback implementing all revert cases (node add→delete, node update→restore, node delete→recreate, same for edges), `isRevertingRef` to prevent double audit recording, `getRevertActionType` helper, explicit audit trail write for the revert itself, toast notification on success
+- **Learnings for future iterations:**
+  - Reverting uses the same `setNodes`/`setEdges` state setters, so CRDT sync happens automatically through the existing effects that watch `nodesForCRDT`/`edgesForCRDT` — no explicit CRDT call needed.
+  - To prevent double audit recording (once from the sync effect, once from the explicit revert write), use an `isRevertingRef` guard set synchronously before `setNodes`/`setEdges` and cleared with `setTimeout(() => ..., 0)` after React processes the state updates.
+  - The revert audit entry uses inverse action types: reverting `node_add` records `node_delete`, reverting `node_delete` records `node_add`, `node_update` stays `node_update`.
+  - The `previous_state` and `new_state` are swapped for the revert audit entry: what was `new_state` (the current state being reverted) becomes `previous_state`, and what was `previous_state` (the state being restored) becomes `new_state`.
+  - Reverting a `node_add` also removes connected edges to prevent dangling edge references.
+  - The RevertConfirmDialog uses `z-[70]` to layer above the ActivityHistorySidebar (`z-40`).
+  - The Revert button uses CSS `group-hover:inline-block` pattern to appear only on entry hover, keeping the UI clean.
+  - No browser testing tools are available; manual verification is needed.
 ---
