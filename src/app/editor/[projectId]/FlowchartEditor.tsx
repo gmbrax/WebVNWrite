@@ -33,16 +33,21 @@ import ProjectSettingsModal from '@/components/editor/ProjectSettingsModal'
 import ConditionEditor from '@/components/editor/ConditionEditor'
 import ExportValidationModal, { type ValidationIssue } from '@/components/editor/ExportValidationModal'
 import { EditorProvider } from '@/components/editor/EditorContext'
-import { RealtimeConnection, type ConnectionState, type PresenceUser } from '@/lib/collaboration/realtime'
+import { RealtimeConnection, type ConnectionState, type PresenceUser, type RemoteCursor, type NodeLock } from '@/lib/collaboration/realtime'
+import type { NodeLockInfo } from '@/components/editor/EditorContext'
+import RemoteCursors from '@/components/editor/RemoteCursors'
 import { CRDTManager } from '@/lib/collaboration/crdt'
+import { AuditTrailRecorder } from '@/lib/collaboration/auditTrail'
 import ShareModal from '@/components/editor/ShareModal'
+import ActivityHistorySidebar, { type AuditEntry } from '@/components/editor/ActivityHistorySidebar'
+import CollaborationToast, { type CollaborationNotification } from '@/components/editor/CollaborationToast'
 import type { FlowchartData, FlowchartNode, FlowchartEdge, Character, Variable, Condition } from '@/types/flowchart'
 
 // LocalStorage key prefix for draft saves
 const DRAFT_KEY_PREFIX = 'vnwrite-draft-'
 
-// Debounce delay in ms
-const AUTOSAVE_DEBOUNCE_MS = 1000
+// Debounce delay for LocalStorage draft saves
+const AUTOSAVE_DEBOUNCE_MS = 5000
 
 type ContextMenuState = {
   x: number
@@ -302,6 +307,28 @@ function randomHexColor(): string {
   return RANDOM_COLORS[Math.floor(Math.random() * RANDOM_COLORS.length)]
 }
 
+// Generate a consistent color from a user ID hash (same logic as PresenceAvatars)
+function getUserColor(userId: string): string {
+  let hash = 0
+  for (let i = 0; i < userId.length; i++) {
+    hash = ((hash << 5) - hash + userId.charCodeAt(i)) | 0
+  }
+  return RANDOM_COLORS[Math.abs(hash) % RANDOM_COLORS.length]
+}
+
+// Determine the action type for a revert audit entry
+function getRevertActionType(originalActionType: string): string {
+  switch (originalActionType) {
+    case 'node_add': return 'node_delete' // reverting an add = deleting
+    case 'node_delete': return 'node_add' // reverting a delete = adding back
+    case 'node_update': return 'node_update' // reverting an update = updating back
+    case 'edge_add': return 'edge_delete'
+    case 'edge_delete': return 'edge_add'
+    case 'edge_update': return 'edge_update'
+    default: return originalActionType
+  }
+}
+
 // Compute auto-migration of existing free-text values to character/variable definitions
 function computeMigration(initialData: FlowchartData, shouldMigrate: boolean) {
   if (!shouldMigrate) {
@@ -500,17 +527,31 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
 
   const [characters, setCharacters] = useState<Character[]>(migratedData.characters)
   const [variables, setVariables] = useState<Variable[]>(migratedData.variables)
+
+  // Refs to always have the latest characters/variables for the CRDT persist callback
+  const charactersRef = useRef(characters)
+  const variablesRef = useRef(variables)
+  charactersRef.current = characters
+  variablesRef.current = variables
   const [showSettings, setShowSettings] = useState(false)
   const [showShare, setShowShare] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(migratedData.toastMessage)
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[] | null>(null)
   const [warningNodeIds, setWarningNodeIds] = useState<Set<string>>(new Set())
   const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected')
   const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([])
+  const [remoteCursors, setRemoteCursors] = useState<RemoteCursor[]>([])
   const realtimeRef = useRef<RealtimeConnection | null>(null)
   const crdtRef = useRef<CRDTManager | null>(null)
-  const isRemoteUpdateRef = useRef(false)
+  const auditRef = useRef<AuditTrailRecorder | null>(null)
+  const cursorThrottleRef = useRef<number>(0)
+  const [collaborationNotifications, setCollaborationNotifications] = useState<CollaborationNotification[]>([])
+  const [nodeLocks, setNodeLocks] = useState<Map<string, NodeLockInfo>>(new Map())
+  const localLockRef = useRef<string | null>(null) // node ID currently locked by this user
+  const lockExpiryTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const isRevertingRef = useRef(false) // guards against double audit recording during revert
 
   // Initialize CRDT manager and connect to Supabase Realtime channel on mount
   useEffect(() => {
@@ -518,25 +559,26 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
 
     const crdtManager = new CRDTManager({
       onNodesChange: (crdtNodes: FlowchartNode[]) => {
-        isRemoteUpdateRef.current = true
         setNodes(toReactFlowNodes(crdtNodes))
-        isRemoteUpdateRef.current = false
       },
       onEdgesChange: (crdtEdges: FlowchartEdge[]) => {
-        isRemoteUpdateRef.current = true
         setEdges(toReactFlowEdges(crdtEdges))
-        isRemoteUpdateRef.current = false
       },
       onPersist: async (persistNodes: FlowchartNode[], persistEdges: FlowchartEdge[]) => {
         try {
+          // Auto-persist saves the current state for durability. We do NOT
+          // broadcast state-refresh here because CRDT already syncs nodes/edges
+          // via yjs-update broadcasts. Broadcasting here causes ping-pong:
+          // other clients fetch from DB, overwrite their local variables/characters,
+          // then their persist writes stale data back, causing a loop.
           await supabase
             .from('projects')
             .update({
               flowchart_data: {
                 nodes: persistNodes,
                 edges: persistEdges,
-                characters,
-                variables,
+                characters: charactersRef.current,
+                variables: variablesRef.current,
               },
             })
             .eq('id', projectId)
@@ -550,9 +592,78 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
     crdtManager.initializeFromData(migratedData.nodes, migratedData.edges)
     crdtRef.current = crdtManager
 
+    // Initialize audit trail recorder
+    const auditRecorder = new AuditTrailRecorder(projectId, userId)
+    auditRecorder.initialize(migratedData.nodes, migratedData.edges)
+    auditRef.current = auditRecorder
+
     const connection = new RealtimeConnection(projectId, userId, userDisplayName, {
       onConnectionStateChange: setConnectionState,
       onPresenceSync: setPresenceUsers,
+      onPresenceJoin: (user) => {
+        setCollaborationNotifications((prev) => [
+          ...prev,
+          { id: nanoid(), displayName: user.displayName, type: 'join', color: getUserColor(user.userId) },
+        ])
+        // Send full CRDT state so the joining client gets caught up
+        crdtManager.broadcastFullState()
+      },
+      onPresenceLeave: (user) => {
+        setCollaborationNotifications((prev) => [
+          ...prev,
+          { id: nanoid(), displayName: user.displayName, type: 'leave', color: getUserColor(user.userId) },
+        ])
+      },
+      onCursorUpdate: (cursor) => {
+        setRemoteCursors((prev) => {
+          const existing = prev.findIndex((c) => c.userId === cursor.userId)
+          if (existing >= 0) {
+            const updated = [...prev]
+            updated[existing] = cursor
+            return updated
+          }
+          return [...prev, cursor]
+        })
+      },
+      onNodeLockUpdate: (lock: NodeLock | null, lockUserId: string) => {
+        setNodeLocks((prev) => {
+          const next = new Map(prev)
+          if (lock) {
+            next.set(lock.nodeId, { ...lock, color: getUserColor(lock.userId) })
+          } else {
+            // Remove any lock held by this user
+            for (const [nodeId, info] of next) {
+              if (info.userId === lockUserId) {
+                next.delete(nodeId)
+              }
+            }
+          }
+          return next
+        })
+      },
+      onCRDTUpdate: (update: number[]) => {
+        crdtManager.applyRemoteUpdate(update)
+      },
+      onStateRefresh: async () => {
+        try {
+          const sb = createClient()
+          const { data } = await sb
+            .from('projects')
+            .select('flowchart_data')
+            .eq('id', projectId)
+            .single()
+          if (data?.flowchart_data) {
+            const fd = data.flowchart_data as FlowchartData
+            setNodes(toReactFlowNodes(fd.nodes))
+            setEdges(toReactFlowEdges(fd.edges))
+            setCharacters(fd.characters)
+            setVariables(fd.variables)
+            crdtManager.refreshFromData(fd.nodes, fd.edges)
+          }
+        } catch {
+          // Non-critical: user can still manually refresh
+        }
+      },
       onChannelSubscribed: (channel) => {
         crdtManager.connectChannel(channel)
       },
@@ -561,13 +672,52 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
     connection.connect()
 
     return () => {
+      // Release any held lock before disconnecting
+      if (localLockRef.current) {
+        connection.broadcastNodeLock(null)
+        localLockRef.current = null
+      }
       connection.disconnect()
       realtimeRef.current = null
       crdtManager.destroy()
       crdtRef.current = null
+      auditRecorder.destroy()
+      auditRef.current = null
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, userId, userDisplayName])
+
+  // Manage connection lifecycle based on visibility and user activity
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        realtimeRef.current?.notifyVisibilityResumed()
+      }
+    }
+
+    // Throttle activity notifications to avoid excessive calls
+    let activityThrottled = false
+    const throttledActivity = () => {
+      if (activityThrottled) return
+      activityThrottled = true
+      realtimeRef.current?.notifyActivity()
+      setTimeout(() => { activityThrottled = false }, 10_000)
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    document.addEventListener('mousedown', throttledActivity)
+    document.addEventListener('keydown', throttledActivity)
+    document.addEventListener('scroll', throttledActivity, true)
+    document.addEventListener('mousemove', throttledActivity)
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+      document.removeEventListener('mousedown', throttledActivity)
+      document.removeEventListener('keydown', throttledActivity)
+      document.removeEventListener('scroll', throttledActivity, true)
+      document.removeEventListener('mousemove', throttledActivity)
+    }
+  }, [])
 
   // Sync local React Flow state changes to CRDT (skip remote-originated updates)
   const nodesForCRDT = useMemo(() => {
@@ -591,14 +741,222 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   }, [edges])
 
   useEffect(() => {
-    if (isRemoteUpdateRef.current) return
     crdtRef.current?.updateNodes(nodesForCRDT)
+    if (!isRevertingRef.current) {
+      auditRef.current?.recordNodeChanges(nodesForCRDT)
+    }
   }, [nodesForCRDT])
 
   useEffect(() => {
-    if (isRemoteUpdateRef.current) return
     crdtRef.current?.updateEdges(edgesForCRDT)
+    if (!isRevertingRef.current) {
+      auditRef.current?.recordEdgeChanges(edgesForCRDT)
+    }
   }, [edgesForCRDT])
+
+  // Broadcast cursor position on mouse move (throttled to 50ms)
+  const handleMouseMove = useCallback(
+    (event: React.MouseEvent) => {
+      const now = Date.now()
+      if (now - cursorThrottleRef.current < 50) return
+      cursorThrottleRef.current = now
+
+      const connection = realtimeRef.current
+      if (!connection) return
+
+      // Convert screen position to flow coordinates
+      const bounds = event.currentTarget.getBoundingClientRect()
+      const screenX = event.clientX - bounds.left
+      const screenY = event.clientY - bounds.top
+      const flowPosition = screenToFlowPosition({ x: screenX, y: screenY })
+
+      connection.broadcastCursor(flowPosition)
+    },
+    [screenToFlowPosition]
+  )
+
+  // Remove cursors and locks for users who leave
+  useEffect(() => {
+    setRemoteCursors((prev) =>
+      prev.filter((cursor) =>
+        presenceUsers.some((u) => u.userId === cursor.userId)
+      )
+    )
+    setNodeLocks((prev) => {
+      const next = new Map(prev)
+      let changed = false
+      for (const [nodeId, info] of next) {
+        if (!presenceUsers.some((u) => u.userId === info.userId)) {
+          next.delete(nodeId)
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [presenceUsers])
+
+  // Lock auto-expiry: expire locks after 60 seconds of inactivity
+  useEffect(() => {
+    const LOCK_EXPIRY_MS = 60_000
+    lockExpiryTimerRef.current = setInterval(() => {
+      const now = Date.now()
+      setNodeLocks((prev) => {
+        const next = new Map(prev)
+        let changed = false
+        for (const [nodeId, info] of next) {
+          if (now - info.lockedAt > LOCK_EXPIRY_MS) {
+            next.delete(nodeId)
+            changed = true
+          }
+        }
+        return changed ? next : prev
+      })
+    }, 5000) // Check every 5 seconds
+
+    return () => {
+      if (lockExpiryTimerRef.current) {
+        clearInterval(lockExpiryTimerRef.current)
+        lockExpiryTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const handleDismissNotification = useCallback((id: string) => {
+    setCollaborationNotifications((prev) => prev.filter((n) => n.id !== id))
+  }, [])
+
+  const handleHistorySelectEntity = useCallback((entityId: string, actionType: string) => {
+    if (actionType.startsWith('node_')) {
+      // Select the node on the canvas
+      setNodes((nds) =>
+        nds.map((n) => ({ ...n, selected: n.id === entityId }))
+      )
+      setEdges((eds) =>
+        eds.map((e) => ({ ...e, selected: false }))
+      )
+    } else if (actionType.startsWith('edge_')) {
+      // Select the edge on the canvas
+      setEdges((eds) =>
+        eds.map((e) => ({ ...e, selected: e.id === entityId }))
+      )
+      setNodes((nds) =>
+        nds.map((n) => ({ ...n, selected: false }))
+      )
+    }
+  }, [setNodes, setEdges])
+
+  const handleRevertEntry = useCallback((entry: AuditEntry) => {
+    const { action_type, entity_id, previous_state, new_state } = entry
+
+    // Guard against double audit recording - we write our own audit entry for the revert
+    isRevertingRef.current = true
+    // Reset after React has processed the state updates
+    setTimeout(() => { isRevertingRef.current = false }, 0)
+
+    if (action_type === 'node_add') {
+      // Revert an addition = delete the node
+      setNodes((nds) => nds.filter((n) => n.id !== entity_id))
+      // Also remove any edges connected to this node
+      setEdges((eds) => eds.filter((e) => e.source !== entity_id && e.target !== entity_id))
+    } else if (action_type === 'node_update') {
+      // Revert an update = restore previous state
+      if (previous_state) {
+        const prevNode = previous_state as unknown as FlowchartNode
+        setNodes((nds) =>
+          nds.map((n) =>
+            n.id === entity_id
+              ? { ...n, position: prevNode.position, data: prevNode.data }
+              : n
+          )
+        )
+      }
+    } else if (action_type === 'node_delete') {
+      // Revert a deletion = re-create the node from previous_state
+      if (previous_state) {
+        const prevNode = previous_state as unknown as FlowchartNode
+        const newReactFlowNode: Node = {
+          id: prevNode.id,
+          type: prevNode.type,
+          position: prevNode.position,
+          data: prevNode.data,
+        }
+        setNodes((nds) => [...nds, newReactFlowNode])
+      }
+    } else if (action_type === 'edge_add') {
+      // Revert an edge addition = delete the edge
+      setEdges((eds) => eds.filter((e) => e.id !== entity_id))
+    } else if (action_type === 'edge_update') {
+      // Revert an edge update = restore previous state
+      if (previous_state) {
+        const prevEdge = previous_state as unknown as FlowchartEdge
+        setEdges((eds) =>
+          eds.map((e) =>
+            e.id === entity_id
+              ? {
+                  ...e,
+                  source: prevEdge.source,
+                  sourceHandle: prevEdge.sourceHandle,
+                  target: prevEdge.target,
+                  targetHandle: prevEdge.targetHandle,
+                  data: prevEdge.data,
+                }
+              : e
+          )
+        )
+      }
+    } else if (action_type === 'edge_delete') {
+      // Revert an edge deletion = re-create the edge from previous_state
+      if (previous_state) {
+        const prevEdge = previous_state as unknown as FlowchartEdge
+        const newReactFlowEdge: Edge = {
+          id: prevEdge.id,
+          source: prevEdge.source,
+          sourceHandle: prevEdge.sourceHandle,
+          target: prevEdge.target,
+          targetHandle: prevEdge.targetHandle,
+          data: prevEdge.data,
+          type: 'conditional',
+          markerEnd: { type: MarkerType.ArrowClosed },
+        }
+        setEdges((eds) => [...eds, newReactFlowEdge])
+      }
+    }
+
+    // Record the revert as a new audit trail entry (fire-and-forget)
+    const supabase = createClient()
+    const revertActionType = getRevertActionType(action_type)
+    supabase
+      .from('audit_trail')
+      .insert({
+        project_id: projectId,
+        user_id: userId,
+        action_type: revertActionType,
+        entity_id,
+        previous_state: new_state, // "previous" for the revert is the current state (which was new_state)
+        new_state: previous_state, // "new" for the revert is what we're restoring to
+      })
+      .then(({ error }) => {
+        if (error) {
+          console.error('[Revert] Failed to write revert audit entry:', error)
+        }
+      })
+
+    setToast({ message: 'Change reverted successfully', type: 'success' })
+  }, [setNodes, setEdges, projectId, userId])
+
+  const handleNodeFocus = useCallback((nodeId: string) => {
+    // Broadcast lock for this node
+    localLockRef.current = nodeId
+    realtimeRef.current?.broadcastNodeLock(nodeId)
+  }, [])
+
+  const handleNodeBlur = useCallback(() => {
+    // Release lock
+    if (localLockRef.current) {
+      localLockRef.current = null
+      realtimeRef.current?.broadcastNodeLock(null)
+    }
+  }, [])
 
   const handleAddCharacter = useCallback(
     (name: string, color: string): string => {
@@ -621,8 +979,16 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
   )
 
   const editorContextValue = useMemo(
-    () => ({ characters, onAddCharacter: handleAddCharacter, variables, onAddVariable: handleAddVariableDefinition }),
-    [characters, handleAddCharacter, variables, handleAddVariableDefinition]
+    () => ({
+      characters,
+      onAddCharacter: handleAddCharacter,
+      variables,
+      onAddVariable: handleAddVariableDefinition,
+      nodeLocks,
+      onNodeFocus: handleNodeFocus,
+      onNodeBlur: handleNodeBlur,
+    }),
+    [characters, handleAddCharacter, variables, handleAddVariableDefinition, nodeLocks, handleNodeFocus, handleNodeBlur]
   )
 
   const getCharacterUsageCount = useCallback(
@@ -835,6 +1201,9 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
 
       // Update last saved data ref to mark as not dirty
       lastSavedDataRef.current = flowchartData
+
+      // Notify other connected clients to refresh from the database
+      realtimeRef.current?.broadcastStateRefresh()
 
       setToast({ message: 'Project saved successfully', type: 'success' })
     } catch (error) {
@@ -1207,10 +1576,11 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
           onImport={handleImport}
           onProjectSettings={() => setShowSettings(true)}
           onShare={() => setShowShare(true)}
+          onHistory={() => setShowHistory((v) => !v)}
           connectionState={connectionState}
           presenceUsers={presenceUsers}
         />
-        <div className="flex-1">
+        <div className="relative flex-1" onMouseMove={handleMouseMove}>
           <ReactFlow
             nodes={styledNodes}
             edges={edges}
@@ -1231,6 +1601,15 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
             <Background variant={BackgroundVariant.Dots} gap={16} size={1} />
             <Controls position="bottom-right" />
           </ReactFlow>
+          <RemoteCursors cursors={remoteCursors} />
+          {showHistory && (
+            <ActivityHistorySidebar
+              projectId={projectId}
+              onClose={() => setShowHistory(false)}
+              onSelectEntity={handleHistorySelectEntity}
+              onRevert={handleRevertEntry}
+            />
+          )}
         </div>
         {contextMenu && (
           <ContextMenu
@@ -1287,6 +1666,17 @@ function FlowchartEditorInner({ projectId, projectName, userId, userDisplayName,
             type="success"
             onClose={() => setToastMessage(null)}
           />
+        )}
+        {collaborationNotifications.length > 0 && (
+          <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2">
+            {collaborationNotifications.map((notification) => (
+              <CollaborationToast
+                key={notification.id}
+                notification={notification}
+                onDismiss={handleDismissNotification}
+              />
+            ))}
+          </div>
         )}
       </div>
     </EditorProvider>
